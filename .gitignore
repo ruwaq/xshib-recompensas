@@ -1,0 +1,5 @@
+# Ignorar archivos sensibles y de entorno
+.env
+.env.*
+logs/
+*.log
