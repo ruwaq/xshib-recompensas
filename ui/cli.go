@@ -4,10 +4,23 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	// "os" // No longer directly exiting from here or running tea.Program
 
 	"github.com/munay/xshib-rewards-system/appcontext" // Import appcontext
 	"github.com/munay/xshib-rewards-system/models"     // Keep for RewardProgram type
+	"github.com/munay/xshib-rewards-system/scheduler"  // Import scheduler package
+)
+
+// ANSI color codes - Define them here if not already common
+const (
+	colorReset   = "\033[0m"
+	colorRed     = "\033[31m"
+	colorGreen   = "\033[32m"
+	colorYellow  = "\033[33m"
+	colorBlue    = "\033[34m"
+	colorMagenta = "\033[35m" // Added for consistency
+	colorCyan    = "\033[36m"
+	colorWhite   = "\033[37m" // Added for consistency
+	colorBold    = "\033[1m"
 )
 
 // menuItem struct might be useful for a simpler CLI menu later
@@ -31,86 +44,137 @@ var MenuItems = []menuItem{ // Exported for potential use in main
 	{category: "[ SISTEMA ]", title: "Salir", id: "exit"}, // This ID will need to be handled differently
 }
 
-// Placeholder for a new UI function or to be removed if main.go handles UI directly.
-// For now, this file will mostly hold definitions and helper functions if needed.
+// formatDurationCountdown formats time.Duration into a human-readable countdown string with color.
+func formatDurationCountdown(d time.Duration) string {
+	if d < 0 {
+		// If the time has passed, indicate it clearly
+		return colorRed + "Ahora/Pasado" + colorReset
+	}
 
-// generateProgramStatusOutput can be repurposed to print directly to console
-// It needs the AppContext to get the config.
+	var colorCode string
+	if d < 1*time.Minute {
+		colorCode = colorRed // Less than 1 min
+	} else if d < 10*time.Minute {
+		colorCode = colorYellow // Less than 10 mins
+	} else {
+		colorCode = colorGreen // 10 mins or more
+	}
+
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+	seconds := int(d.Seconds()) % 60
+
+	var parts []string
+	if days > 0 {
+		parts = append(parts, fmt.Sprintf("%dd", days))
+	}
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%dh", hours))
+	}
+	if minutes > 0 {
+		parts = append(parts, fmt.Sprintf("%dm", minutes))
+	}
+	// Only show seconds if duration is less than a minute or if it's the only unit left
+	if d < 1*time.Minute || (days == 0 && hours == 0 && minutes == 0 && seconds > 0) {
+		parts = append(parts, fmt.Sprintf("%ds", seconds))
+	}
+
+	if len(parts) == 0 {
+		// Should ideally not happen if d >= 0, but handle just in case
+		return colorCode + "< 1s" + colorReset
+	}
+
+	// Join the first two parts for brevity if more than two exist
+	if len(parts) > 2 {
+		parts = parts[:2]
+	}
+
+	return colorCode + strings.Join(parts, " ") + colorReset
+}
+
+// GenerateProgramStatusOutput generates the formatted string for program status.
 func GenerateProgramStatusOutput(appCtx *appcontext.AppContext) string {
 	var out strings.Builder
 	cfg := appCtx.Config
+	now := time.Now()
 
-	// ANSI color codes
-	const (
-		colorReset  = "\033[0m"
-		colorRed    = "\033[31m"
-		colorGreen  = "\033[32m"
-		colorYellow = "\033[33m"
-		colorCyan   = "\033[36m"
-		colorBold   = "\033[1m"
-	)
+	out.WriteString(fmt.Sprintf("Actualizado: %s%s%s\n\n", colorCyan, now.Format("2006-01-02 15:04:05"), colorReset))
+	// Added new column "PRÓX. PAGO (EN)" - Adjust widths
+	// Original widths: 4 | 18 | 9 | 10 | 20 | = 61 + 6 separators = 67
+	// New widths:      4 | 18 | 9 | 10 | 20 | 15 | = 76 + 7 separators = 83
+	out.WriteString("┌────┬──────────────────┬─────────┬──────────┬────────────────────┬─────────────────┐\n")
+	out.WriteString(fmt.Sprintf("│ %sID%s │ %sPROGRAMA%s        │ %sESTADO%s  │ %sASSET%s    │ %sPRÓXIMO PAGO%s      │ %sPRÓX. PAGO (EN)%s │\n",
+		colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset))
+	out.WriteString("├────┼──────────────────┼─────────┼──────────┼────────────────────┼─────────────────┤\n")
 
-	out.WriteString(fmt.Sprintf("Actualizado: %s%s%s\n\n", colorCyan, time.Now().Format("2006-01-02 15:04:05"), colorReset))
-	out.WriteString("┌────┬──────────────────┬─────────┬──────────┬────────────────────┐\n")
-	out.WriteString(fmt.Sprintf("│ %sID%s │ %sPROGRAMA%s        │ %sESTADO%s  │ %sASSET%s    │ %sPRÓXIMO PAGO%s      │\n", colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset))
-	out.WriteString("├────┼──────────────────┼─────────┼──────────┼────────────────────┤\n")
+	// Get tasks once outside the loop for efficiency
+	var allTasks []scheduler.Task // Use scheduler.Task
+	if appCtx.Scheduler != nil {
+		allTasks = appCtx.Scheduler.GetTasks()
+	}
+	tasksMap := make(map[string]scheduler.Task) // Use scheduler.Task
+	for _, task := range allTasks {
+		tasksMap[task.ID] = task
+	}
 
 	for i, prog := range cfg.RewardPrograms {
-		statusStr := colorRed + "✖" + colorReset // Default to Red X
+		statusStr := colorRed + "✖ Inactivo" + colorReset // Default to Red X + Text
 		isLPEnabled := prog.LiquidityProgram.Enabled && (prog.LiquidityProgram.PoolID != "" || len(prog.LiquidityProgram.PoolAssets) > 0)
 		isHPEnabled := prog.HoldingProgram.Enabled && (prog.HoldingProgram.MinBalance > 0 || prog.HoldingProgram.DurationDays > 0)
 		if prog.IsActive && (isLPEnabled || isHPEnabled) {
-			statusStr = colorGreen + "✓" + colorReset // Green check if active and enabled
+			statusStr = colorGreen + "✓ Activo" + colorReset // Green check + Text
 		}
-		
+
 		nombre := prog.ProjectName
 		if len(nombre) > 16 {
 			nombre = nombre[:13] + "..."
 		}
 
-		proxPagoStr := colorYellow + "N/A" + colorReset // Default to Yellow N/A
-		if appCtx.Scheduler != nil {
-			allTasks := appCtx.Scheduler.GetTasks()
-			payoutTaskID := prog.ProgramID + "_payout"
-			foundTask := false
-			for _, task := range allTasks {
-				if task.ID == payoutTaskID {
-					if !task.NextRun.IsZero() {
-						proxPagoStr = colorCyan + task.NextRun.Format("02/01/06 15:04:05") + colorReset
-					} else {
-						proxPagoStr = colorYellow + "No programado" + colorReset
-					}
-					foundTask = true
-					break
-				}
+		proxPagoStr := colorYellow + "N/A" + colorReset         // Default next run time string
+		countdownStr := colorYellow + "N/A" + colorReset        // Default countdown string
+		payoutTaskID := prog.ProgramID + "_payout"
+
+		if task, found := tasksMap[payoutTaskID]; found {
+			if !task.NextRun.IsZero() {
+				proxPagoStr = colorCyan + task.NextRun.Format("02/01/06 15:04:05") + colorReset
+				timeRemaining := task.NextRun.Sub(now)
+				countdownStr = formatDurationCountdown(timeRemaining)
+			} else {
+				proxPagoStr = colorYellow + "No programado" + colorReset
+				countdownStr = colorYellow + "No programado" + colorReset
 			}
-			if !foundTask {
-				proxPagoStr = colorYellow + "No agendado" + colorReset
-			}
+		} else {
+			proxPagoStr = colorYellow + "No agendado" + colorReset
+			countdownStr = colorYellow + "No agendado" + colorReset
 		}
-		// Ensure correct spacing for colored status string (ANSI codes don't count for width)
-		// The status column is 7 characters wide for the text itself.
-		// We print the colored string, then add spaces if the visible part is shorter.
-		// For "✖" or "✓", visible length is 1. Need 6 spaces.
-		// This is a bit tricky with Sprintf's alignment. Let's format manually for this column.
-		// The format string `%-7s` expects the string itself to be 7 chars.
-		// A simpler way is to ensure the string content + padding is right.
-		// For now, let's assume the impact on alignment is minor or acceptable.
-		// A more robust way would be to calculate visible length and pad accordingly.
-		out.WriteString(fmt.Sprintf("│ %2d │ %-16s │ %s       │ %-8s │ %-18s │\n", i+1, nombre, statusStr, prog.RewardAsset.Code, proxPagoStr))
+
+		// Manual alignment for status column (9 chars wide)
+		statusVisibleLen := 7 // Length of "✓ Activo" or "✖ Inactivo"
+		statusPadding := strings.Repeat(" ", 9-statusVisibleLen)
+
+		// Format the row with the new countdown column
+		out.WriteString(fmt.Sprintf("│ %2d │ %-16s │ %s%s │ %-8s │ %-18s │ %-15s │\n",
+			i+1,
+			nombre,
+			statusStr, statusPadding, // Status + padding
+			prog.RewardAsset.Code,
+			proxPagoStr,  // Next run time
+			countdownStr, // Countdown
+		))
 	}
-	out.WriteString("└────┴──────────────────┴─────────┴──────────┴────────────────────┘\n")
+	out.WriteString("└────┴──────────────────┴─────────┴──────────┴────────────────────┴─────────────────┘\n")
 	out.WriteString(fmt.Sprintf("\n%s• Información de configuración:%s\n", colorBold, colorReset))
 	for _, prog := range cfg.RewardPrograms {
 		out.WriteString(fmt.Sprintf("  - %s%s%s:\n    ID: %s\n    Distribución: %s...\n    Frecuencias: %s%s / %s%s\n",
 			colorGreen, prog.ProjectName, colorReset,
 			prog.ProgramID,
 			prog.DistributionAccountPublicKey[:8],
-			colorCyan, prog.CalculationFrequency, // Removed colorReset
-			colorCyan, prog.PayoutFrequency))      // Removed colorReset and added colorReset at the end of the line if needed, but newline handles it.
+			colorCyan, prog.CalculationFrequency,
+			colorCyan, prog.PayoutFrequency))
 		if prog.Type == "liquidity_pool" && prog.LiquidityProgram.PoolID != "" {
 			network := cfg.Network
-			if network != "public" && network != "testnet" { network = "public" }
+			if network != "public" && network != "testnet" { network = "public" } // Default to public if invalid
 			poolLink := fmt.Sprintf("https://stellar.expert/explorer/%s/liquidity-pool/%s", network, prog.LiquidityProgram.PoolID)
 			out.WriteString(fmt.Sprintf("    Pool Link: %s%s%s\n", colorCyan, poolLink, colorReset))
 		}
@@ -130,6 +194,3 @@ func CountActivePrograms(programs []models.RewardProgram) int {
 	}
 	return count
 }
-
-// The Run function that started BubbleTea is removed.
-// main.go will need to be adapted.
