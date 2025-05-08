@@ -53,7 +53,7 @@ type RewardProgram struct {
 	TargetAsset                  *Asset                 `json:"target_asset,omitempty"`
 	RewardAsset                  Asset                  `json:"reward_asset"`
 	DistributionAccountPublicKey string                 `json:"distribution_account_public_key"`
-	DistributionAccountSecretKey string                 `json:"distribution_account_secret_key"` // Load from config
+	DistributionAccountSecretKey string                 `json:"distribution_account_secret_key"` // Load from config.json as requested
 	IsActive                     bool                   `json:"is_active"`
 	CalculationFrequency         string                 `json:"calculation_frequency"`
 	PayoutFrequency              string                 `json:"payout_frequency"`
@@ -62,6 +62,7 @@ type RewardProgram struct {
 	RewardPoolAmount             string                 `json:"reward_pool_amount"`
 	LastCalculationTime          int64                  `json:"-"` // Timestamp del último cálculo
 	LastPayoutTime               int64                  `json:"-"` // Timestamp del último pago
+	ExcludedAccounts             []string               `json:"excluded_accounts,omitempty"` // Lista de cuentas a excluir de recompensas
 	LiquidityProgram             LiquidityProgramConfig `json:"liquidity_program"`
 	HoldingProgram               HoldingProgramConfig   `json:"holding_program"`
 }

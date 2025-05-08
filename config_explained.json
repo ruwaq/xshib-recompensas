@@ -1,0 +1,57 @@
+{
+  "network": "testnet",
+  "horizon_url": "https://horizon-testnet.stellar.org/",
+  "reward_programs": [
+    {
+      "program_id": "xshibt-lp-rewards-testnet",
+      "project_name": "XSHIBT LP Rewards testnet",
+      "type": "liquidity_pool",
+      "reward_asset": {
+        "code": "XSHIBT",
+        "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X"
+      },
+      "distribution_account_public_key": "GAYES36VZUWL437CC2IIJ7OUCWYWESEOJ6GITMTCHEF6OOYWIUNBKVXI",
+      "distribution_account_secret_key": "SCNYRRCYBGTVB2MP3DGYWFUUQNUCDLYKSFNNFBS5GCG6YNMCW2ECUN6F",
+      "is_active": true,
+      "calculation_frequency": "@every 1m",
+      "payout_frequency": "@every 1m",
+      "memo": "entrega",
+      "total_reward_amount_per_payout": "2",
+      "excluded_accounts": [],
+      "liquidity_program": {
+        "enabled": true,
+        "min_lp_balance": "1",
+        "pool_assets": [
+          { "code": "XSHIBT", "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X" },
+          { "code": "XLM", "issuer": "" }
+        ]
+      }
+    },
+    {
+      "program_id": "xshibt-holding-rewards-testnet",
+      "project_name": "XSHIBT Holding Rewards testnet",
+      "type": "holding",
+      "target_asset": {
+        "code": "XSHIBT",
+        "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X"
+      },
+      "reward_asset": {
+        "code": "XSHIBT",
+        "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X"
+      },
+      "distribution_account_public_key": "GAYES36VZUWL437CC2IIJ7OUCWYWESEOJ6GITMTCHEF6OOYWIUNBKVXI",
+      "distribution_account_secret_key": "SCNYRRCYBGTVB2MP3DGYWFUUQNUCDLYKSFNNFBS5GCG6YNMCW2ECUN6F",
+      "is_active": true,
+      "calculation_frequency": "@every 1m",
+      "payout_frequency": "@every 1m",
+      "memo": "dadoo",
+      "total_reward_amount_per_payout": "2",
+      "excluded_accounts": [],
+      "holding_program": {
+        "enabled": true,
+        "min_balance": 1,
+        "duration_days": 0
+      }
+    }
+  ]
+}

@@ -16,7 +16,10 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/keypair"
+	// horizon "github.com/stellar/go/protocols/horizon" // Keep for other uses if any, or remove if TransactionSuccess is the only use
+	"github.com/stellar/go/protocols/horizon" // Assuming other types from here are still used. If not, this might need adjustment.
 	"github.com/stellar/go/txnbuild"
+	"github.com/stellar/go/xdr" // Needed for parsing ResultXDR
 )
 
 const stellarExpertAPIBaseURL = "https://api.stellar.expert"
@@ -116,13 +119,32 @@ func SendTransaction(client *horizonclient.Client, sourceSecretKey string, opera
 		return fmt.Errorf("error fetching source account details: %w", err)
 	}
 
+	// Fetch fee stats from Horizon to determine a dynamic base fee.
+	var actualBaseFee uint64
+	feeStats, feeStatsErr := client.FeeStats()
+	if feeStatsErr != nil {
+		logrus.WithError(feeStatsErr).Warn("Failed to fetch fee stats from Horizon, using MinBaseFee as fallback.")
+		actualBaseFee = txnbuild.MinBaseFee
+	} else {
+		actualBaseFee = uint64(feeStats.LastLedgerBaseFee)
+		if actualBaseFee < txnbuild.MinBaseFee {
+			logrus.WithFields(logrus.Fields{
+				"fetched_base_fee": actualBaseFee,
+				"min_base_fee":     txnbuild.MinBaseFee,
+			}).Warn("Fetched base fee is less than MinBaseFee, using MinBaseFee.")
+			actualBaseFee = txnbuild.MinBaseFee
+		}
+		logrus.WithField("dynamic_base_fee", actualBaseFee).Info("Using dynamic base fee from Horizon fee stats.")
+	}
+
 	// Build the transaction.
+	// Use a specific timeout (e.g., 5 minutes) instead of infinite, as recommended.
 	txParams := txnbuild.TransactionParams{
 		SourceAccount:        &sourceAccount,
 		IncrementSequenceNum: true,
 		Operations:           operations,
-		BaseFee:              txnbuild.MinBaseFee,                                               // Consider using dynamic fees.
-		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewInfiniteTimeout()}, // Use infinite timeout for simplicity, or NewTimebounds(time.Now(), time.Now().Add(300*time.Second))
+		BaseFee:              int64(actualBaseFee), // Use dynamically determined base fee, converted to int64
+		Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(300)}, // 5 minute timeout
 	}
 
 	// Add memo if provided, trimming whitespace.
@@ -171,16 +193,153 @@ func SendTransaction(client *horizonclient.Client, sourceSecretKey string, opera
 		return fmt.Errorf("error encoding transaction: %w", err)
 	}
 
-	resp, err := client.SubmitTransactionXDR(txBase64)
-	if err != nil {
-		logrus.WithError(err).Error("Error submitting transaction to Stellar network")
-		return fmt.Errorf("error submitting transaction: %w", err)
+	var hznTxResp horizon.Transaction // Use type from protocols/horizon
+	var submitErr error               // Use a distinct variable for submission errors
+
+	maxRetries := 3
+	retryDelay := 5 * time.Second
+
+	// The 'tx' and 'txBase64' variables are from the outer scope of this block
+	// and will be updated if a retry requires rebuilding the transaction.
+	// 'sourceAccount' is also from the outer scope and will be updated.
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		logrus.Infof("Attempt %d/%d: Submitting transaction XDR...", attempt, maxRetries)
+		hznTxResp, submitErr = client.SubmitTransactionXDR(txBase64)
+
+		if submitErr == nil {
+			// Submission to Horizon was successful. Now check on-ledger status.
+			logrus.WithField("tx_hash", hznTxResp.Hash).Infof("Transaction submitted to Horizon on attempt %d. Ledger: %d. Checking on-ledger status...", attempt, hznTxResp.Ledger)
+
+			if hznTxResp.Successful {
+				lastTransactionHash = hznTxResp.Hash
+				logrus.WithField("tx_hash", hznTxResp.Hash).Info("Transaction was successful on the Stellar ledger.")
+				return nil // Fully successful
+			}
+			// Transaction was included in a ledger but failed. This is a terminal failure for this transaction.
+			errMsg := fmt.Sprintf("transaction %s failed on ledger after successful submission. Hash: %s, Ledger: %d, Result XDR: %s", hznTxResp.Hash, hznTxResp.Hash, hznTxResp.Ledger, hznTxResp.ResultXdr)
+			
+			fieldsToLog := logrus.Fields{
+				"tx_hash":    hznTxResp.Hash,
+				"ledger":     hznTxResp.Ledger,
+				"result_xdr": hznTxResp.ResultXdr,
+			}
+
+			var txResult xdr.TransactionResult
+			errParse := xdr.SafeUnmarshalBase64(hznTxResp.ResultXdr, &txResult)
+			if errParse == nil {
+				fieldsToLog["parsed_tx_result_code"] = txResult.Result.Code.String()
+				errMsg += fmt.Sprintf(". Parsed Transaction Result Code: %s", txResult.Result.Code.String())
+				if txResult.Result.Results != nil && len(*txResult.Result.Results) > 0 {
+					opResultStrings := []string{}
+					for i, opRes := range *txResult.Result.Results {
+						opResultStrings = append(opResultStrings, fmt.Sprintf("Op%d_ResultCode:%s", i, opRes.Code.String())) // opRes.Code is OperationResultCode
+					}
+					fieldsToLog["parsed_op_result_codes"] = strings.Join(opResultStrings, "; ")
+					errMsg += fmt.Sprintf(". Operation Result Codes: [%s]", strings.Join(opResultStrings, "; "))
+				}
+			} else {
+				fieldsToLog["result_xdr_parse_error"] = errParse.Error()
+				errMsg += fmt.Sprintf(". Could not parse ResultXDR: %v", errParse)
+			}
+			
+			logrus.WithFields(fieldsToLog).Error("Transaction failed on ledger after successful submission.")
+			return fmt.Errorf(errMsg) // Return this specific on-ledger failure. Do not retry.
+		}
+
+		// Log the raw error for every failed attempt before further processing
+		logrus.WithError(submitErr).Errorf("Attempt %d/%d: Failed to submit transaction", attempt, maxRetries)
+
+		hError := horizonclient.GetError(submitErr)
+		isTimeoutError := false
+
+		if hError != nil {
+			problemFields := logrus.Fields{
+				"status": hError.Problem.Status,
+				"title":  hError.Problem.Title,
+				"detail": hError.Problem.Detail,
+			}
+			// Add explicit nil check for the Extras map itself before accessing len() or assigning
+			if hError.Problem.Extras != nil && len(hError.Problem.Extras) > 0 {
+				problemFields["extras"] = hError.Problem.Extras
+			}
+			logrus.WithFields(problemFields).Error("Detailed Horizon error on submission attempt")
+
+			// Check for timeout conditions based on status code, title, or error message string
+			if strings.Contains(submitErr.Error(), "Transaction Submission Timeout") ||
+				(hError.Problem.Status == http.StatusGatewayTimeout) || // 504 Gateway Timeout
+				(hError.Problem.Title == "Timeout") { // Check for "Timeout" in title
+				isTimeoutError = true
+			}
+		} else if strings.Contains(submitErr.Error(), "Transaction Submission Timeout") {
+			// Fallback for non-horizon.Error types that still indicate a timeout via message
+			isTimeoutError = true
+		}
+
+		if isTimeoutError && attempt < maxRetries {
+			logrus.Warnf("Attempt %d/%d: Encountered timeout error. Retrying in %v...", attempt, maxRetries, retryDelay)
+			time.Sleep(retryDelay)
+
+			logrus.Info("Re-fetching source account details for fresh sequence number before retry...")
+			var accErr error
+			// Use horizon.Account type
+			var currentSourceAccount horizon.Account // This is from protocols/horizon.Account
+			currentSourceAccount, accErr = client.AccountDetail(horizonclient.AccountRequest{AccountID: sourceKp.Address()})
+			if accErr != nil {
+				logrus.WithError(accErr).Error("Failed to re-fetch source account details during retry. Aborting retries for this transaction.")
+				return fmt.Errorf("error submitting transaction (failed to refresh account for retry after initial error '%v'): %w", accErr, submitErr)
+			}
+			sourceAccount = currentSourceAccount // Update the function-scoped sourceAccount
+
+			// Re-build the transaction with the new sequence number
+			// txParams is defined in the outer scope; we re-initialize it here with the new sourceAccount
+			// Ensure to use the same dynamic fee (actualBaseFee) and timeout settings as the initial attempt.
+			// actualBaseFee is available from the outer scope of the SendTransaction function.
+			txRebuildParams := txnbuild.TransactionParams{
+				SourceAccount:        &currentSourceAccount, // Use the updated currentSourceAccount
+				IncrementSequenceNum: true,
+				Operations:           operations,
+				BaseFee:              int64(actualBaseFee), // Use the same actualBaseFee, converted to int64
+				Preconditions:        txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(300)}, // Use 5 minute timeout
+			}
+			if memoText != "" { // memoText is from function params, already trimmed
+				txRebuildParams.Memo = txnbuild.MemoText(memoText)
+			}
+
+			logrus.Info("Re-building transaction with new sequence number...")
+			var buildErr, signErr, encodeErr error // Use new error variables for this block
+
+			// 'tx' and 'txBase64' are from the outer scope of SendTransaction
+			tx, buildErr = txnbuild.NewTransaction(txRebuildParams)
+			if buildErr != nil {
+				logrus.WithError(buildErr).Error("Failed to re-build transaction during retry. Aborting retries.")
+				return fmt.Errorf("error re-building transaction for retry (after initial error '%v'): %w", buildErr, submitErr)
+			}
+
+			tx, signErr = tx.Sign(GetNetworkPassphrase(), sourceKp)
+			if signErr != nil {
+				logrus.WithError(signErr).Error("Failed to re-sign transaction during retry. Aborting retries.")
+				return fmt.Errorf("error re-signing transaction for retry (after initial error '%v'): %w", signErr, submitErr)
+			}
+
+			txBase64, encodeErr = tx.Base64()
+			if encodeErr != nil {
+				logrus.WithError(encodeErr).Error("Failed to re-encode transaction to Base64 during retry. Aborting retries.")
+				return fmt.Errorf("error re-encoding transaction for retry (after initial error '%v'): %w", encodeErr, submitErr)
+			}
+			// Loop continues for the next attempt with the new txBase64
+			continue
+		}
+
+		// If not a timeout error, or if it's the last attempt for a timeout error:
+		logrus.Errorf("Failed to submit transaction after %d attempts. Final error: %v", attempt, submitErr)
+		return fmt.Errorf("error submitting transaction after %d attempts: %w", attempt, submitErr)
 	}
 
-	// Guardar el hash de la transacción exitosa
-	lastTransactionHash = resp.Hash
-	logrus.WithField("tx_hash", resp.Hash).Info("Transaction submitted successfully")
-	return nil
+	// This line should ideally not be reached if maxRetries >= 1,
+	// as the loop should handle returning success or failure.
+	// However, as a fallback, return the last submission error.
+	return fmt.Errorf("transaction submission failed after %d retries (loop exhausted): %w", maxRetries, submitErr)
 }
 
 // GetLastTransactionHash retorna el hash de la última transacción exitosa enviada
@@ -505,4 +664,14 @@ func GetLiquidityPoolByID(liquidityPoolID string) (*models.HorizonLiquidityPool,
 	}
 
 	return &poolResponse, nil
+}
+
+// GetStellarExplorerLink constructs a URL to view a transaction on Stellar.Expert.
+func GetStellarExplorerLink(txHash string, network string) string {
+	explorerBaseURL := "https://stellar.expert/explorer"
+	if network == "testnet" {
+		return fmt.Sprintf("%s/testnet/tx/%s", explorerBaseURL, txHash)
+	}
+	// Default to public network if not testnet
+	return fmt.Sprintf("%s/public/tx/%s", explorerBaseURL, txHash)
 }

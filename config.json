@@ -15,9 +15,9 @@
       "is_active": true,
       "calculation_frequency": "@every 1m",
       "payout_frequency": "@every 1m",
-      "memo": "XSHIBTtest2",
-      "total_reward_amount_per_payout": "20",
-      "reward_pool_amount": "10",
+      "memo": "LP",
+      "total_reward_amount_per_payout": "2",
+      "excluded_accounts": [],
       "liquidity_program": {
         "enabled": true,
         "min_lp_balance": "1",
@@ -25,11 +25,6 @@
           { "code": "XSHIBT", "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X" },
           { "code": "XLM", "issuer": "" }
         ]
-      },
-      "holding_program": {
-        "enabled": true,
-        "min_balance": 0,
-        "duration_days": 0
       }
     },
     {
@@ -49,14 +44,9 @@
       "is_active": true,
       "calculation_frequency": "@every 1m",
       "payout_frequency": "@every 1m",
-      "memo": "XSHIBTtest3",
-      "total_reward_amount_per_payout": "10",
-      "reward_pool_amount": "10",
-      "liquidity_program": {
-        "enabled": true,
-        "min_lp_balance": "0",
-        "pool_id": ""
-      },
+      "memo": "hold",
+      "total_reward_amount_per_payout": "2",
+      "excluded_accounts": [],
       "holding_program": {
         "enabled": true,
         "min_balance": 1,

@@ -190,49 +190,119 @@ func constructLiquidityPoolID(assetA, assetB txnbuild.Asset, fee int32) (string,
 	return fmt.Sprintf("%x", hash[:]), nil
 }
 
-// calculateRewardsFromBalances calcula las recompensas basadas en los balances
+// isExcluded checks if an account should be excluded from rewards.
+func isExcluded(accountID string, program models.RewardProgram) bool {
+	// Exclude the distribution account itself
+	if accountID == program.DistributionAccountPublicKey {
+		return true
+	}
+	// Check against the excluded list
+	for _, excluded := range program.ExcludedAccounts {
+		if accountID == excluded {
+			return true
+		}
+	}
+	return false
+}
+
+// calculateRewardsFromBalances calcula las recompensas basadas en los balances, excluyendo cuentas especificadas.
 func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, balances map[string]string) []*models.CalculatedPayout {
-	var totalBalance float64
-	participantBalances := make(map[string]float64)
+	var totalEligibleBalance float64
+	eligibleBalances := make(map[string]float64)
+
+	logrus.WithFields(logrus.Fields{
+		"program_id":        program.ProgramID,
+		"initial_count":     len(balances),
+		"distributor":       program.DistributionAccountPublicKey,
+		"excluded_config":   len(program.ExcludedAccounts),
+	}).Debug("Filtrando participantes excluidos...")
+
+	// 1. Filter out excluded accounts and calculate total eligible balance
 	for account, balanceStr := range balances {
+		if isExcluded(account, program) {
+			logrus.WithFields(logrus.Fields{
+				"program_id": program.ProgramID,
+				"account":    account,
+			}).Debug("Excluyendo cuenta de recompensas.")
+			continue // Skip this account
+		}
+
 		balance, err := strconv.ParseFloat(balanceStr, 64)
 		if err != nil {
-			logrus.WithFields(logrus.Fields{"account": account, "balance": balanceStr}).Warn("No se pudo convertir el balance a float64, ignorando cuenta")
+			logrus.WithFields(logrus.Fields{"account": account, "balance": balanceStr, "error": err}).Warn("No se pudo convertir el balance a float64, ignorando cuenta para cálculo.")
 			continue
 		}
-		participantBalances[account] = balance
-		totalBalance += balance
+
+		// Add to eligible list and sum balance only if not excluded and balance is valid
+		eligibleBalances[account] = balance
+		totalEligibleBalance += balance
 	}
+
+	logrus.WithFields(logrus.Fields{
+		"program_id":           program.ProgramID,
+		"eligible_count":       len(eligibleBalances),
+		"total_eligible_balance": totalEligibleBalance,
+	}).Debug("Filtrado completado.")
+
+
+	// 2. Calculate rewards based on eligible balances
 	totalReward, err := strconv.ParseFloat(program.TotalRewardAmountPerPayout, 64)
 	if err != nil {
-		logrus.WithField("total_reward_amount_per_payout", program.TotalRewardAmountPerPayout).Error("No se pudo convertir total_reward_amount_per_payout a float64")
-		return nil
+		logrus.WithFields(logrus.Fields{
+			"program_id": program.ProgramID,
+			"total_reward_amount_per_payout": program.TotalRewardAmountPerPayout,
+			"error": err,
+		}).Error("No se pudo convertir total_reward_amount_per_payout a float64. No se calcularán recompensas.")
+		return nil // Cannot proceed without a valid total reward amount
 	}
+
 	payouts := []*models.CalculatedPayout{}
-	if totalBalance > 0 {
-		for account, balance := range participantBalances {
-			proportion := balance / totalBalance
+	if totalEligibleBalance > 0 && totalReward > 0 { // Ensure there's balance and reward to distribute
+		for account, balance := range eligibleBalances {
+			proportion := balance / totalEligibleBalance
 			amount := proportion * totalReward
+
+			// Ensure calculated amount is not zero or negative due to precision issues
+			if amount <= 0 {
+				logrus.WithFields(logrus.Fields{
+					"program_id": program.ProgramID,
+					"account":    account,
+					"balance":    balance,
+					"proportion": proportion,
+					"amount":     amount,
+				}).Warn("Monto de recompensa calculado es cero o negativo, saltando pago.")
+				continue
+			}
+
 			logrus.WithFields(logrus.Fields{
+				"program_id": program.ProgramID,
 				"account":    account,
 				"balance":    balance,
 				"proportion": proportion,
 				"amount":     amount,
-			}).Debug("Calculando recompensa para cuenta")
+			}).Debug("Calculando recompensa para cuenta elegible")
 			payout := &models.CalculatedPayout{
 				Account: account,
-				Amount:  fmt.Sprintf("%.7f", amount),
+				Amount:  fmt.Sprintf("%.7f", amount), // Format with 7 decimal places for Stellar
 				Paid:    false,
 			}
 			payouts = append(payouts, payout)
 		}
+	} else {
+		logrus.WithFields(logrus.Fields{
+			"program_id":           program.ProgramID,
+			"total_eligible_balance": totalEligibleBalance,
+			"total_reward":         totalReward,
+		}).Warn("No se generaron pagos porque el balance total elegible o el monto total de recompensa es cero o menor.")
 	}
+
 	logrus.WithFields(logrus.Fields{
-		"program_id":    program.ProgramID,
-		"total_balance": totalBalance,
-		"total_reward":  totalReward,
-		"payouts_count": len(payouts),
-	}).Info("Cálculo de recompensas completado")
+		"program_id":           program.ProgramID,
+		"total_eligible_balance": totalEligibleBalance,
+		"total_reward":         totalReward,
+		"eligible_accounts":    len(eligibleBalances),
+		"payouts_generated":    len(payouts),
+	}).Info("Cálculo de recompensas para cuentas elegibles completado")
 	return payouts
 }
 

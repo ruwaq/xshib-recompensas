@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io/ioutil"
 	"os"
+	// "strings" // No longer needed
 
 	"github.com/munay/xshib-rewards-system/models"
 	"github.com/sirupsen/logrus"
@@ -55,5 +56,16 @@ func LoadConfigRaw(path string) (*Config, error) {
 	if err := json.Unmarshal(bytes, &cfg); err != nil {
 		return nil, err
 	}
+
+	// Secret keys are now loaded directly from JSON via the struct tag in models.RewardProgram
+
+	// Add a check to warn if keys are missing in the loaded config
+	for _, program := range cfg.RewardPrograms {
+		if program.DistributionAccountSecretKey == "" {
+			logrus.Warnf("Secret key for program %s (%s) is MISSING in config.json. Payouts for this program will fail.", program.ProjectName, program.ProgramID)
+		}
+	}
+
+
 	return &cfg, nil
 }
