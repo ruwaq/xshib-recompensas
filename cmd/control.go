@@ -2,8 +2,12 @@ package cmd
 
 import (
 	"fmt"
-	"github.com/munay/xshib-rewards-system/stellar" // Added for GetStellarExplorerLink
-	"github.com/sirupsen/logrus"                    // For logging within command logic
+	"time" // Added for time.Now()
+
+	// "github.com/munay/xshib-rewards-system/stellar" // No longer needed here, ui.PrintFinalReport handles explorer links
+	"github.com/munay/xshib-rewards-system/models" // Added for models.FinalReport
+	"github.com/munay/xshib-rewards-system/ui"     // Import for PrintFinalReport
+	"github.com/sirupsen/logrus"                   // For logging within command logic
 	"github.com/spf13/cobra"
 )
 
@@ -52,20 +56,35 @@ var manualCalcCmd = &cobra.Command{
 			colorBold, selectedProgram.DistributionAccountPublicKey[:12], colorReset+colorCyan, colorReset)
 		fmt.Printf("%s   └── Por favor, espera mientras se completa el proceso...%s\n", colorFaint, colorReset)
 
-		err = appCtx.Calculator.CalculateRewards(*selectedProgram)
-		if err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
+		// For manual calculation, we don't proceed to payout, so we don't have a PayoutExecutor report.
+		// We should display the skipped details from the calculation directly.
+		// Capture all 5 return values, assign unused counts to blank identifier.
+		_, skippedCalcDetails, _, _, errCalc := appCtx.Calculator.CalculateRewards(*selectedProgram)
+		if errCalc != nil {
+			logrus.WithError(errCalc).WithFields(logrus.Fields{
 				"program_id":   selectedProgram.ProgramID,
 				"project_name": selectedProgram.ProjectName,
 			}).Error("Error durante el cálculo manual de recompensas")
-			fmt.Printf("\n%s✖ Error durante el cálculo de recompensas para %s: %v%s\n", colorRed, selectedProgram.ProjectName, err, colorReset) // User-facing
-			fmt.Printf("%s⚠ Revisar logs para detalles completos del error.%s\n", colorYellow, colorReset)                                      // User-facing
+			fmt.Printf("\n%s✖ Error durante el cálculo de recompensas para %s: %v%s\n", colorRed, selectedProgram.ProjectName, errCalc, colorReset) 
+			fmt.Printf("%s⚠ Revisar logs para detalles completos del error.%s\n", colorYellow, colorReset)                                      
 		} else {
 			logrus.WithFields(logrus.Fields{
 				"program_id":   selectedProgram.ProgramID,
 				"project_name": selectedProgram.ProjectName,
 			}).Info("Cálculo manual de recompensas completado exitosamente")
-			fmt.Printf("\n%s✓ Cálculo de recompensas completado exitosamente.%s\n", colorGreen, colorReset) // User-facing
+			fmt.Printf("\n%s✓ Cálculo de recompensas completado exitosamente.%s\n", colorGreen, colorReset) 
+		}
+		
+		// Display skipped calculation details if any
+		if len(skippedCalcDetails) > 0 {
+			fmt.Printf("\n%s--- Detalles de Participantes Omitidos en Cálculo (%d) ---%s\n", colorYellow, len(skippedCalcDetails), colorReset)
+			// This could be a simplified table or list, as ui.PrintFinalReport is more comprehensive
+			// For now, let's just list them simply. A more formatted output can be added to ui package later if needed.
+			for _, skip := range skippedCalcDetails {
+				fmt.Printf("  Cuenta: %s, Razón: %s, Balance Original: %s, Detalles: %s\n",
+					skip.AccountID, skip.Reason, skip.OriginalBalance, skip.Details)
+			}
+			fmt.Println("----------------------------------------------------")
 		}
 	},
 }
@@ -76,6 +95,13 @@ var manualPayoutCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		logrus.Infof("Executing 'control payout' command")
 		appCtx := getAppContext()
+		
+		// Manual payout should ideally run calculation first to get the latest state.
+		// Or, it should operate on previously cached calculations.
+		// For simplicity and to ensure fresh data for manual payout, let's run calculation first.
+		// This also allows us to get skippedCalcDetails.
+
+		// (Code for selecting program is above this part)
 
 		fmt.Printf("\n%s╭─────────────────────────────────────────╮%s\n", colorBlue, colorReset)
 		fmt.Printf("%s│%s     %sEJECUCIÓN MANUAL DE PAGOS%s       %s│%s\n", colorBlue, colorReset, colorBold+colorWhite, colorReset, colorBlue, colorReset)
@@ -131,52 +157,71 @@ var manualPayoutCmd = &cobra.Command{
 			return
 		}
 
-		executionErr := appCtx.PayoutExecutor.ExecutePayouts(*selectedProgram) // This function should internally handle secret key usage
-		txHashes := appCtx.PayoutExecutor.GetLastTransactionHashes()
+		// Run calculation first to get current payouts and skipped details
+		logrus.Infof("Ejecutando cálculo previo para el pago manual del programa: %s", selectedProgram.ProgramID)
+		// Capture all 5 return values
+		_, skippedCalcDetailsPayout, initialConsideredPayout, eligiblePayout, errCalcPayout := appCtx.Calculator.CalculateRewards(*selectedProgram)
+		if errCalcPayout != nil {
+			logrus.WithError(errCalcPayout).Errorf("Error durante el cálculo previo para el pago manual del programa %s. No se procederá con el pago.", selectedProgram.ProgramID)
+			fmt.Printf("\n%s✖ Error en cálculo previo: %v. No se puede proceder con el pago.%s\n", colorRed, errCalcPayout, colorReset)
+			// Optionally display skippedCalcDetailsPayout here if relevant despite error
+			// If calc fails, create a minimal report to show these skips
+			minimalReport := models.FinalReport{
+				ProgramSummary: models.ProgramExecutionSummary{
+					ProgramID:                   selectedProgram.ProgramID,
+					ProgramName:                 selectedProgram.ProjectName,
+					RewardAsset:                 selectedProgram.RewardAsset,
+					ExecutionStartTime:          time.Now(), // Or a more relevant start time
+					Status:                      "CALCULATION_FAILED_PRE_PAYOUT",
+					TotalParticipantsConsidered: initialConsideredPayout, // Use count even if calc failed
+					TotalParticipantsEligible:   eligiblePayout,      // Use count even if calc failed
+				},
+				CalculationSkips: skippedCalcDetailsPayout,
+			}
+			minimalReport.ProgramSummary.ExecutionEndTime = time.Now()
+			ui.PrintFinalReport(minimalReport, appCtx.Config.Network)
+			return
+		}
+		logrus.Infof("Cálculo previo para pago manual completado para %s. Omitidos en cálculo: %d", selectedProgram.ProgramID, len(skippedCalcDetailsPayout))
 
+
+		payoutExecReport, executionErr := appCtx.PayoutExecutor.ExecutePayouts(appCtx.Config, *selectedProgram)
+		
 		if executionErr != nil {
 			logrus.WithError(executionErr).WithFields(logrus.Fields{
 				"program_id": selectedProgram.ProgramID,
 			}).Error("Error general durante la ejecución manual de pagos")
-			fmt.Printf("\n%s✖ Error al iniciar el proceso de pagos: %v%s\n", colorRed, executionErr, colorReset) // User-facing
-		}
-
-		if len(txHashes) > 0 {
+		} else {
 			logrus.WithFields(logrus.Fields{
 				"program_id": selectedProgram.ProgramID,
-				"tx_count":   len(txHashes),
-			}).Info("Transacciones de pago enviadas manualmente")
-			fmt.Printf("\n%s✓ Transacciones de pago enviadas:%s\n", colorGreen, colorReset) // User-facing
-			for i, txHash := range txHashes {
-				fmt.Printf("  %d. Hash: %s%s%s\n", i+1, colorWhite, txHash, colorReset) // User-facing
-				fmt.Printf("     Link: %s%s%s\n", colorCyan, stellar.GetStellarExplorerLink(txHash, appCtx.Config.Network), colorReset) // User-facing
-			}
-		} else if executionErr == nil { // Only show this if there wasn't a general executionErr but still no txHashes
-			logrus.WithField("program_id", selectedProgram.ProgramID).Warn("No se completó exitosamente ninguna transacción de pago en ejecución manual, aunque no hubo error general.")
-			fmt.Printf("\n%s✖ No se completó exitosamente ninguna transacción de pago.%s\n", colorRed, colorReset) // User-facing
-			fmt.Printf("%s   Revisar logs para detalles de errores individuales en los intentos de pago.%s\n", colorYellow, colorReset) // User-facing
+			}).Info("Proceso de ejecución de pagos manuales completado.")
 		}
 
+		// Combine calculation skips with the payout execution report
+		payoutExecReport.CalculationSkips = skippedCalcDetailsPayout
+		// Populate participant counts from calculation phase
+		payoutExecReport.ProgramSummary.TotalParticipantsConsidered = initialConsideredPayout
+		payoutExecReport.ProgramSummary.TotalParticipantsEligible = eligiblePayout
+		ui.PrintFinalReport(payoutExecReport, appCtx.Config.Network)
+		
+		// The old summary logic below is now covered by PrintFinalReport.
+		// txHashes := appCtx.PayoutExecutor.GetLastTransactionHashes()
+		// if len(txHashes) > 0 { ... }
+		// fmt.Printf("\n%s--- Resumen de Pagos ---%s\n", colorBold, colorReset) 
+		// ... etc.
 
-		fmt.Printf("\n%s--- Resumen de Pagos ---%s\n", colorBold, colorReset) // User-facing
-		totalDistributed, uniqueWalletsPaid := appCtx.PayoutExecutor.GetPayoutSummary()
-		logrus.WithFields(logrus.Fields{
-			"program_id":        selectedProgram.ProgramID,
-			"total_distributed": totalDistributed,
-			"unique_wallets":    uniqueWalletsPaid,
-			"reward_asset":      selectedProgram.RewardAsset.Code,
-		}).Info("Resumen de pagos manuales")
-		fmt.Printf("• Total Distribuido: %s%.7f %s%s\n", colorGreen, totalDistributed, selectedProgram.RewardAsset.Code, colorReset) // User-facing
-		fmt.Printf("• Wallets Únicas Pagadas: %s%d%s\n", colorGreen, uniqueWalletsPaid, colorReset)                                 // User-facing
-
-		distBalance, err := appCtx.PayoutExecutor.FetchDistributionAccountBalance(selectedProgram.DistributionAccountPublicKey, selectedProgram.RewardAsset)
+		// Optionally, still fetch and display post-payout balance if desired,
+		// or integrate this into PrintFinalReport if it's always needed.
+		// For now, keeping it separate as it's a post-summary action.
+		fmt.Printf("\n%s--- Saldo Post-Pago Cuenta Distribución ---%s\n", colorBold, colorReset)
+		distBalance, err := appCtx.PayoutExecutor.FetchDistributionAccountBalance(appCtx.Config, selectedProgram.DistributionAccountPublicKey, selectedProgram.RewardAsset)
 		if err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"program_id":   selectedProgram.ProgramID,
 				"dist_account": selectedProgram.DistributionAccountPublicKey,
 				"asset":        selectedProgram.RewardAsset.Code,
 			}).Error("Error al obtener saldo de la cuenta de distribución después del pago manual")
-			fmt.Printf("• Saldo Wallet Distribución (%s): %sError al obtener saldo: %v%s\n", selectedProgram.RewardAsset.Code, colorRed, err, colorReset) // User-facing
+			fmt.Printf("• Saldo Wallet (%s): %sError al obtener saldo: %v%s\n", selectedProgram.RewardAsset.Code, colorRed, err, colorReset)
 		} else {
 			logrus.WithFields(logrus.Fields{
 				"program_id":   selectedProgram.ProgramID,
@@ -184,10 +229,10 @@ var manualPayoutCmd = &cobra.Command{
 				"asset":        selectedProgram.RewardAsset.Code,
 				"balance":      distBalance,
 			}).Info("Saldo de la cuenta de distribución después del pago manual")
-			fmt.Printf("• Saldo Wallet Distribución (%s): %s%s%s\n", selectedProgram.RewardAsset.Code, colorGreen, distBalance, colorReset) // User-facing
+			fmt.Printf("• Saldo Wallet (%s): %s%s%s\n", selectedProgram.RewardAsset.Code, colorGreen, distBalance, colorReset)
 		}
-		fmt.Println("-------------------------") // User-facing
-		fmt.Println("\nProceso de ejecución de pagos manuales finalizado.") // User-facing
+		fmt.Println("------------------------------------------")
+		fmt.Println("\nProceso de ejecución de pagos manuales finalizado.")
 	},
 }
 

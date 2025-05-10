@@ -1,56 +1,128 @@
 {
-  "network": "testnet",
-  "horizon_url": "https://horizon-testnet.stellar.org/",
+  "network": "public",
+  "horizon_url": "https://horizon.stellar.org/",
   "reward_programs": [
+    
     {
-      "program_id": "xshibt-lp-rewards-testnet",
-      "project_name": "XSHIBT LP Rewards testnet",
+      "program_id": "xshib-xlm-lp-rewards-mainnet",
+      "project_name": "XSHIB/XLM LP Rewards Mainnet",
       "type": "liquidity_pool",
       "reward_asset": {
-        "code": "XSHIBT",
-        "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X"
+        "code": "XSHIB",
+        "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
       },
-      "distribution_account_public_key": "GAYES36VZUWL437CC2IIJ7OUCWYWESEOJ6GITMTCHEF6OOYWIUNBKVXI",
-      "distribution_account_secret_key": "SCNYRRCYBGTVB2MP3DGYWFUUQNUCDLYKSFNNFBS5GCG6YNMCW2ECUN6F",
+      "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
+      "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "calculation_frequency": "@every 1m",
-      "payout_frequency": "@every 1m",
-      "memo": "LP",
-      "total_reward_amount_per_payout": "2",
+      "payout_frequency": "@every 4h",
+      "memo": "LP XSHIB/XLM",
+      "total_reward_amount_per_payout": "100000",
       "excluded_accounts": [],
       "liquidity_program": {
         "enabled": true,
         "min_lp_balance": "1",
         "pool_assets": [
-          { "code": "XSHIBT", "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X" },
+          { "code": "XSHIB", "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG" },
           { "code": "XLM", "issuer": "" }
         ]
       }
     },
     {
-      "program_id": "xshibt-holding-rewards-testnet",
-      "project_name": "XSHIBT Holding Rewards testnet",
+      "program_id": "xshib-holding-rewards-mainnet",
+      "project_name": "XSHIB Holding Rewards Mainnet",
       "type": "holding",
       "target_asset": {
-        "code": "XSHIBT",
-        "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X"
+        "code": "XSHIB",
+        "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
       },
       "reward_asset": {
-        "code": "XSHIBT",
-        "issuer": "GCDXJRAX7IBGW63GLSR53AZADX53AP2FSMZSWT7BP7BRWGANFEUYPV7X"
+        "code": "XSHIB",
+        "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
       },
-      "distribution_account_public_key": "GAYES36VZUWL437CC2IIJ7OUCWYWESEOJ6GITMTCHEF6OOYWIUNBKVXI",
-      "distribution_account_secret_key": "SCNYRRCYBGTVB2MP3DGYWFUUQNUCDLYKSFNNFBS5GCG6YNMCW2ECUN6F",
+      "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
+      "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "calculation_frequency": "@every 1m",
-      "payout_frequency": "@every 1m",
-      "memo": "hold",
-      "total_reward_amount_per_payout": "2",
+      "payout_frequency": "@every 4h",
+      "memo": "Hold XSHIB",
+      "total_reward_amount_per_payout": "100000",
       "excluded_accounts": [],
       "holding_program": {
         "enabled": true,
         "min_balance": 1,
         "duration_days": 0
+      }
+    },
+    {
+      "program_id": "nuna-holding-rewards-mainnet",
+      "project_name": "NUNA Holding Rewards Mainnet",
+      "type": "holding",
+      "target_asset": {
+        "code": "NUNA",
+        "issuer": "GCX2ENOVSSOOH6G4HIOBMPCBFXHDVDGA546NK3ZFX3NP3QS25BKZBWOW"
+      },
+      "reward_asset": {
+        "code": "XSHIB",
+        "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
+      },
+      "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
+      "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
+      "is_active": true,
+      "payout_frequency": "@every 4h",
+      "memo": "Hold NUNA",
+      "total_reward_amount_per_payout": "100000",
+      "excluded_accounts": [],
+      "holding_program": {
+        "enabled": true,
+        "min_balance": 1,
+        "duration_days": 0
+      }
+    },
+    {
+      "program_id": "nuna-xshib-lp-rewards-mainnet",
+      "project_name": "NUNA/XSHIB LP Rewards Mainnet",
+      "type": "liquidity_pool",
+      "reward_asset": {
+        "code": "XSHIB",
+        "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
+      },
+      "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
+      "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
+      "is_active": true,
+      "payout_frequency": "@every 4h",
+      "memo": "LP NUNA/XSHIB",
+      "total_reward_amount_per_payout": "100000",
+      "excluded_accounts": [],
+      "liquidity_program": {
+        "enabled": true,
+        "min_lp_balance": "1",
+        "pool_assets": [
+          { "code": "NUNA", "issuer": "GCX2ENOVSSOOH6G4HIOBMPCBFXHDVDGA546NK3ZFX3NP3QS25BKZBWOW" },
+          { "code": "XSHIB", "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG" }
+        ]
+      }
+    },
+    {
+      "program_id": "xlm-nuna-lp-rewards-mainnet",
+      "project_name": "XLM/NUNA LP Rewards Mainnet",
+      "type": "liquidity_pool",
+      "reward_asset": {
+        "code": "XSHIB",
+        "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
+      },
+      "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
+      "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
+      "is_active": true,
+      "payout_frequency": "@every 4h",
+      "memo": "LP XLM/NUNA",
+      "total_reward_amount_per_payout": "100000",
+      "excluded_accounts": [],
+      "liquidity_program": {
+        "enabled": true,
+        "min_lp_balance": "1",
+        "pool_assets": [
+          { "code": "XLM", "issuer": "" },
+          { "code": "NUNA", "issuer": "GCX2ENOVSSOOH6G4HIOBMPCBFXHDVDGA546NK3ZFX3NP3QS25BKZBWOW" }
+        ]
       }
     }
   ]

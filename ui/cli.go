@@ -121,7 +121,8 @@ func GenerateProgramStatusOutput(appCtx *appcontext.AppContext) string {
 	for i, prog := range cfg.RewardPrograms {
 		statusStr := colorRed + "✖ Inactivo" + colorReset // Default to Red X + Text
 		isLPEnabled := prog.LiquidityProgram.Enabled && (prog.LiquidityProgram.PoolID != "" || len(prog.LiquidityProgram.PoolAssets) > 0)
-		isHPEnabled := prog.HoldingProgram.Enabled && (prog.HoldingProgram.MinBalance > 0 || prog.HoldingProgram.DurationDays > 0)
+		// Updated isHPEnabled to remove MinBalance check
+		isHPEnabled := prog.HoldingProgram.Enabled && prog.HoldingProgram.DurationDays > 0
 		if prog.IsActive && (isLPEnabled || isHPEnabled) {
 			statusStr = colorGreen + "✓ Activo" + colorReset // Green check + Text
 		}
@@ -166,11 +167,10 @@ func GenerateProgramStatusOutput(appCtx *appcontext.AppContext) string {
 	out.WriteString("└────┴──────────────────┴─────────┴──────────┴────────────────────┴─────────────────┘\n")
 	out.WriteString(fmt.Sprintf("\n%s• Información de configuración:%s\n", colorBold, colorReset))
 	for _, prog := range cfg.RewardPrograms {
-		out.WriteString(fmt.Sprintf("  - %s%s%s:\n    ID: %s\n    Distribución: %s...\n    Frecuencias: %s%s / %s%s\n",
+		out.WriteString(fmt.Sprintf("  - %s%s%s:\n    ID: %s\n    Distribución: %s...\n    Frecuencia Pago: %s%s\n",
 			colorGreen, prog.ProjectName, colorReset,
 			prog.ProgramID,
 			prog.DistributionAccountPublicKey[:8],
-			colorCyan, prog.CalculationFrequency,
 			colorCyan, prog.PayoutFrequency))
 		if prog.Type == "liquidity_pool" && prog.LiquidityProgram.PoolID != "" {
 			network := cfg.Network
@@ -187,7 +187,8 @@ func CountActivePrograms(programs []models.RewardProgram) int {
 	count := 0
 	for _, prog := range programs {
 		isLPEnabled := prog.LiquidityProgram.Enabled && (prog.LiquidityProgram.PoolID != "" || len(prog.LiquidityProgram.PoolAssets) > 0)
-		isHPEnabled := prog.HoldingProgram.Enabled && (prog.HoldingProgram.MinBalance > 0 || prog.HoldingProgram.DurationDays > 0)
+		// Updated isHPEnabled to remove MinBalance check
+		isHPEnabled := prog.HoldingProgram.Enabled && prog.HoldingProgram.DurationDays > 0
 		if prog.IsActive && (isLPEnabled || isHPEnabled) {
 			count++
 		}

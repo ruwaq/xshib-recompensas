@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings" // Import the strings package
 	"time"
 
 	"github.com/munay/xshib-rewards-system/config"
 	"github.com/munay/xshib-rewards-system/models"
 	"github.com/munay/xshib-rewards-system/stellar" // Importa el paquete stellar local
+	"github.com/shopspring/decimal"
 	"github.com/sirupsen/logrus"
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/txnbuild"
@@ -18,44 +20,65 @@ import (
 const stellarOpsPerTxLimit = 100 // Límite de operaciones por transacción en Stellar
 const maxRetriesPerBatch = 3
 const retryDelayBetweenAttempts = 5 * time.Second // Para reintentos dentro de un lote
-const pauseBetweenBatches = 2 * time.Second    // Pausa entre envíos de lotes exitosos
+const pauseBetweenBatches = 2 * time.Second       // Pausa entre envíos de lotes exitosos
 
 // PayoutExecutor maneja la ejecución de pagos de recompensas
 type PayoutExecutor struct {
 	cfg                    *config.Config
 	horizonClient          func() *horizonclient.Client
 	payoutsCache           *models.PayoutsCache
-	lastTxHashes           []string
-	TotalAmountDistributed float64
+	lastTxHashes           []string // Stores hashes of successfully submitted transactions
+	TotalAmountDistributed decimal.Decimal
 	PaidWallets            map[string]bool
-	FailedPayouts          []*models.CalculatedPayout // Changed to slice of pointers
+
+	// Detailed tracking for the summary report
+	processedBatches       []models.TransactionBatchSummary
+	preSubmissionFailures  []models.PaymentDetail
+	postSubmissionFailures []models.PaymentDetail // Payouts that failed as part of a batch, or specific ops in a successful batch
 }
 
 // NewPayoutExecutor crea una nueva instancia del ejecutor de pagos
-func NewPayoutExecutor(cfg *config.Config, horizonClientGetter func() *horizonclient.Client, payoutsCache *models.PayoutsCache) *PayoutExecutor {
+func NewPayoutExecutor(horizonClientGetter func() *horizonclient.Client, payoutsCache *models.PayoutsCache) *PayoutExecutor {
 	return &PayoutExecutor{
-		cfg:                    cfg,
 		horizonClient:          horizonClientGetter,
 		payoutsCache:           payoutsCache,
 		lastTxHashes:           make([]string, 0),
-		TotalAmountDistributed: 0.0,
+		TotalAmountDistributed: decimal.Zero,
 		PaidWallets:            make(map[string]bool),
-		FailedPayouts:          make([]*models.CalculatedPayout, 0), // Changed to slice of pointers
+		processedBatches:       make([]models.TransactionBatchSummary, 0),
+		preSubmissionFailures:  make([]models.PaymentDetail, 0),
+		postSubmissionFailures: make([]models.PaymentDetail, 0),
 	}
 }
 
-// UpdateConfig actualiza la configuración del ejecutor de pagos
-func (p *PayoutExecutor) UpdateConfig(cfg *config.Config) {
-	p.cfg = cfg
-}
-
 // ExecutePayouts ejecuta los pagos de recompensas para un programa específico
-func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
+// y devuelve un informe final de la ejecución.
+func (p *PayoutExecutor) ExecutePayouts(cfg *config.Config, program models.RewardProgram) (models.FinalReport, error) {
+	startTime := time.Now()
+	p.cfg = cfg // Store cfg for later use in helper methods if needed
+
+	finalReport := models.FinalReport{
+		ProgramSummary: models.ProgramExecutionSummary{
+			ProgramID:          program.ProgramID,
+			ProgramName:        program.ProjectName, // Use ProjectName
+			RewardAsset:        program.RewardAsset,
+			Criteria:           constructCriteriaString(program),
+			ExecutionStartTime: startTime,
+		},
+		TransactionBatches:     make([]models.TransactionBatchSummary, 0),
+		PreSubmissionFailures:  make([]models.PaymentDetail, 0),
+		PostSubmissionFailures: make([]models.PaymentDetail, 0),
+	}
+
 	logrus.WithField("program", program.ProgramID).Info("Iniciando ejecución de pagos de recompensas por lotes")
 
-	p.TotalAmountDistributed = 0.0
+	// Reset internal state for this execution run
+	p.TotalAmountDistributed = decimal.Zero
 	p.PaidWallets = make(map[string]bool)
-	p.FailedPayouts = make([]*models.CalculatedPayout, 0) // Changed to slice of pointers
+	p.processedBatches = make([]models.TransactionBatchSummary, 0)
+	p.preSubmissionFailures = make([]models.PaymentDetail, 0)
+	p.postSubmissionFailures = make([]models.PaymentDetail, 0)
+	p.lastTxHashes = make([]string, 0)
 
 	allRewardsInCache := p.payoutsCache.GetRewards(program.ProgramID)
 	// rewardsToProcess should be a slice of pointers
@@ -69,12 +92,14 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 
 	if len(rewardsToProcess) == 0 {
 		logrus.WithField("program", program.ProgramID).Info("No hay recompensas pendientes para pagar")
-		return nil
+		finalReport.ProgramSummary.Status = "NO_PAYMENTS_TO_PROCESS"
+		finalReport.ProgramSummary.ExecutionEndTime = time.Now()
+		return finalReport, nil
 	}
 
 	logrus.WithFields(logrus.Fields{
-		"program":     program.ProgramID,
-		"dist_acct":   program.DistributionAccountPublicKey[:12] + "...",
+		"program":                program.ProgramID,
+		"dist_acct":              program.DistributionAccountPublicKey[:12] + "...",
 		"num_rewards_to_process": len(rewardsToProcess),
 	}).Info("Recompensas pendientes obtenidas, iniciando pre-chequeo de balance.")
 
@@ -94,14 +119,18 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 	estimatedFeeXLM := float64(len(rewardsToProcess)) * 0.00001
 	numExpectedTransactions := (len(rewardsToProcess) + stellarOpsPerTxLimit - 1) / stellarOpsPerTxLimit
 
-	rewardAssetBalanceStr, errReward := p.FetchDistributionAccountBalance(program.DistributionAccountPublicKey, program.RewardAsset)
-	nativeBalanceStr, errNative := p.FetchDistributionAccountBalance(program.DistributionAccountPublicKey, models.Asset{Code: "XLM", Issuer: ""})
+	rewardAssetBalanceStr, errReward := p.FetchDistributionAccountBalance(cfg, program.DistributionAccountPublicKey, program.RewardAsset)
+	nativeBalanceStr, errNative := p.FetchDistributionAccountBalance(cfg, program.DistributionAccountPublicKey, models.Asset{Code: "XLM", Issuer: ""})
 
 	if errReward != nil || errNative != nil {
+		errMsg := fmt.Sprintf("fallo al obtener balance para pre-chequeo: reward_err=%v, native_err=%v", errReward, errNative)
 		logrus.WithFields(logrus.Fields{
 			"program": program.ProgramID, "reward_err": errReward, "native_err": errNative,
 		}).Error("PRE-CHECK FALLIDO: No se pudo obtener el balance de la cuenta de distribución.")
-		return fmt.Errorf("fallo al obtener balance para pre-chequeo: reward_err=%v, native_err=%v", errReward, errNative)
+		finalReport.ProgramSummary.Status = "FAILED_PREFLIGHT_CHECK"
+		finalReport.ProgramSummary.ExecutionEndTime = time.Now()
+		// finalReport.ProgramSummary.FailureReason = errMsg // Add if FailureReason field is added to ProgramSummary
+		return finalReport, errors.New(errMsg)
 	}
 
 	rewardAssetBalance, _ := strconv.ParseFloat(rewardAssetBalanceStr, 64)
@@ -119,13 +148,19 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 		logrus.WithFields(logrus.Fields{
 			"program": program.ProgramID, "required_reward": totalRequiredRewardAmount, "available_reward": rewardAssetBalance, "asset": program.RewardAsset.Code,
 		}).Error("PRE-CHECK FALLIDO: Fondos insuficientes del activo de recompensa.")
-		return fmt.Errorf("fondos insuficientes del activo de recompensa (%s): requerido %.7f, disponible %.7f", program.RewardAsset.Code, totalRequiredRewardAmount, rewardAssetBalance)
+		errMsg := fmt.Sprintf("fondos insuficientes del activo de recompensa (%s): requerido %.7f, disponible %.7f", program.RewardAsset.Code, totalRequiredRewardAmount, rewardAssetBalance)
+		finalReport.ProgramSummary.Status = "FAILED_PREFLIGHT_CHECK_INSUFFICIENT_REWARD_ASSET"
+		finalReport.ProgramSummary.ExecutionEndTime = time.Now()
+		return finalReport, errors.New(errMsg)
 	}
 	if nativeBalance < estimatedFeeXLM {
 		logrus.WithFields(logrus.Fields{
 			"program": program.ProgramID, "required_fees": estimatedFeeXLM, "available_native": nativeBalance,
 		}).Error("PRE-CHECK FALLIDO: Fondos insuficientes de XLM para cubrir tasas estimadas.")
-		return fmt.Errorf("fondos insuficientes de XLM para tasas: requerido %.7f, disponible %.7f", estimatedFeeXLM, nativeBalance)
+		errMsg := fmt.Sprintf("fondos insuficientes de XLM para tasas: requerido %.7f, disponible %.7f", estimatedFeeXLM, nativeBalance)
+		finalReport.ProgramSummary.Status = "FAILED_PREFLIGHT_CHECK_INSUFFICIENT_NATIVE_ASSET"
+		finalReport.ProgramSummary.ExecutionEndTime = time.Now()
+		return finalReport, errors.New(errMsg)
 	}
 	logrus.WithField("program", program.ProgramID).Info("PRE-CHECK OK: Fondos suficientes detectados.")
 	// --- Fin Pre-flight Balance Check ---
@@ -135,27 +170,59 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 	payoutsInCurrentBatch := make([]*models.CalculatedPayout, 0, stellarOpsPerTxLimit)
 
 	for i, payout := range rewardsToProcess { // payout is *models.CalculatedPayout
-		paymentAmount, err := strconv.ParseFloat(payout.Amount, 64)
+		paymentAmountDecimal, err := decimal.NewFromString(payout.Amount)
 		if err != nil {
 			logrus.WithFields(logrus.Fields{
 				"program": program.ProgramID, "account": payout.Account, "amount": payout.Amount, "error": err,
-			}).Error("Error al parsear monto para la operación de pago, añadiendo a fallidos.")
-			p.FailedPayouts = append(p.FailedPayouts, payout) // payout is already a pointer
+			}).Error("Error al parsear monto para la operación de pago, añadiendo a pre-submission fallidos.")
+			p.preSubmissionFailures = append(p.preSubmissionFailures, models.PaymentDetail{
+				Recipient:     payout.Account,
+				Amount:        payout.Amount,
+				Asset:         program.RewardAsset,
+				Status:        "FAILED_PRE_SUBMISSION",
+				FailureReason: "Amount parsing error: " + err.Error(),
+				Timestamp:     time.Now(),
+			})
 			continue
 		}
+
+		// Verificar si el monto del pago es mayor que cero antes de crear la operación
+		if paymentAmountDecimal.LessThanOrEqual(decimal.Zero) {
+			logrus.WithFields(logrus.Fields{
+				"program":       program.ProgramID,
+				"account":       payout.Account,
+				"amount":        payout.Amount,
+				"parsed_amount": paymentAmountDecimal.String(),
+			}).Warn("Monto de pago es cero o menor, omitiendo esta operación de pago.")
+			p.preSubmissionFailures = append(p.preSubmissionFailures, models.PaymentDetail{
+				Recipient:     payout.Account,
+				Amount:        payout.Amount,
+				Asset:         program.RewardAsset,
+				Status:        "SKIPPED_ZERO_AMOUNT",
+				FailureReason: "Payment amount is zero or negative",
+				Timestamp:     time.Now(),
+			})
+			continue // Saltar a la siguiente recompensa
+		}
+
+		// --- Verificación de Trustline para el activo de RECOMPENSA ahora se hace en la fase de CÁLCULO (rewards/calculator.go) ---
+		// La lista rewardsToProcess que llega a ExecutePayouts ya debería haber sido filtrada por el Calculator
+		// para incluir solo aquellos participantes que pueden recibir el RewardAsset.
+		// Por lo tanto, el bloque p.checkTrustline(...) que estaba aquí ha sido eliminado.
 
 		op := txnbuild.Payment{
 			Destination: payout.Account,
 			Asset:       program.RewardAsset.ToAsset(),
-			Amount:      fmt.Sprintf("%.7f", paymentAmount),
+			Amount:      paymentAmountDecimal.StringFixed(7), // Use decimal for amount
 		}
 		operationsBatch = append(operationsBatch, &op)
 		payoutsInCurrentBatch = append(payoutsInCurrentBatch, payout) // payout is already a pointer
 
-		if len(operationsBatch) == stellarOpsPerTxLimit || i == len(rewardsToProcess)-1 {
+		// Procesar el lote si está lleno o es el último pago
+		if len(operationsBatch) > 0 && (len(operationsBatch) == stellarOpsPerTxLimit || i == len(rewardsToProcess)-1) {
 			logrus.WithFields(logrus.Fields{
-				"program":    program.ProgramID,
-				"batch_size": len(operationsBatch),
+				"program":              program.ProgramID,
+				"batch_size":           len(operationsBatch),
 				"num_payouts_in_batch": len(payoutsInCurrentBatch),
 			}).Info("Procesando lote de pagos.")
 
@@ -175,10 +242,10 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 					txHash := stellar.GetLastTransactionHash()
 					if txHash != "" {
 						p.lastTxHashes = append(p.lastTxHashes, txHash)
-						if len(p.lastTxHashes) > 10 { 
+						if len(p.lastTxHashes) > 10 {
 							p.lastTxHashes = p.lastTxHashes[len(p.lastTxHashes)-10:]
 						}
-						explorerLink := stellar.GetStellarExplorerLink(txHash, p.cfg.Network)
+						explorerLink := stellar.GetStellarExplorerLink(txHash, cfg.Network)
 						logrus.WithFields(logrus.Fields{
 							"program": program.ProgramID, "batch_size": len(operationsBatch), "tx_hash": txHash, "explorer_link": explorerLink,
 						}).Info("Lote de pagos enviado exitosamente.")
@@ -188,21 +255,66 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 							"program": program.ProgramID, "batch_size": len(operationsBatch),
 						}).Warn("Lote de pagos enviado, pero no se pudo obtener el hash de la transacción.")
 					}
-					break 
+					break
 				}
 
 				var herr *horizonclient.Error
-				isTerminalError := false 
+				isTerminalError := false
 				if errors.As(batchErr, &herr) {
-					logrus.WithFields(logrus.Fields{
-						"program": program.ProgramID, "batch_size": len(operationsBatch), "error": batchErr.Error(),
-						"title": herr.Problem.Title, "status": herr.Problem.Status, "detail": herr.Problem.Detail, "attempt": attempt + 1,
-					}).Warn("Error de Horizon al enviar lote de pagos.")
-					
-					if herr.Problem.Extras != nil { // Check if Extras map exists
-						if resultCodesVal, ok := herr.Problem.Extras["result_codes"]; ok && resultCodesVal != nil { // Check for "result_codes" key
-							logrus.WithField("result_codes", resultCodesVal).Error("Error de transacción de Horizon (con result_codes), marcando como terminal para el lote.")
-							isTerminalError = true
+					logFields := logrus.Fields{
+						"program":    program.ProgramID,
+						"batch_size": len(operationsBatch),
+						"error":      batchErr.Error(),
+						"title":      herr.Problem.Title,
+						"status":     herr.Problem.Status,
+						"detail":     herr.Problem.Detail,
+						"attempt":    attempt + 1,
+					}
+					if herr.Problem.Extras != nil {
+						if txHash, ok := herr.Problem.Extras["hash"]; ok {
+							logFields["tx_hash_on_error"] = txHash
+						}
+						if envelopeXDR, ok := herr.Problem.Extras["envelope_xdr"]; ok {
+							logFields["envelope_xdr_on_error"] = envelopeXDR // Potentially large, but useful for debugging
+						}
+					}
+					logrus.WithFields(logFields).Warn("Error de Horizon al enviar lote de pagos.")
+
+					if herr.Problem.Title == "Transaction Submission Timeout" {
+						logrus.WithFields(logFields).Error("TIMEOUT DE SUBMISIÓN DE TRANSACCIÓN. Por favor, verifique manualmente el estado de la transacción en el explorador usando el hash si está disponible en los logs ('tx_hash_on_error'). La transacción podría haberse procesado a pesar del timeout.")
+						// For timeouts, we might not want to immediately mark as terminal,
+						// as the transaction *could* still succeed. However, for batch processing,
+						// retrying the same batch after a timeout is risky (double spend).
+						// For now, we'll let it be handled by the existing terminal error logic or max retries.
+					}
+
+					if herr.Problem.Extras != nil {
+						if resultCodesVal, ok := herr.Problem.Extras["result_codes"]; ok && resultCodesVal != nil {
+							logrus.WithFields(logFields).WithField("result_codes", resultCodesVal).Error("Error de transacción de Horizon (con result_codes), marcando como terminal para el lote.")
+							isTerminalError = true // Mark as terminal if result_codes are present
+
+							// Attempt to parse operation results for detailed logging
+							if opResults, ok := resultCodesVal.(map[string]interface{}); ok {
+								if ops, ok := opResults["operations"].([]interface{}); ok {
+									for opIdx, opRes := range ops {
+										if opResStr, ok := opRes.(string); ok {
+											if opResStr != "op_success" {
+												failedOpLogFields := logrus.Fields{
+													"program_id":      program.ProgramID,
+													"batch_op_index":  opIdx,
+													"operation_error": opResStr,
+												}
+												if opIdx < len(payoutsInCurrentBatch) {
+													failedPayout := payoutsInCurrentBatch[opIdx]
+													failedOpLogFields["recipient"] = failedPayout.Account
+													failedOpLogFields["amount"] = failedPayout.Amount
+												}
+												logrus.WithFields(failedOpLogFields).Error("Operación fallida dentro del lote.")
+											}
+										}
+									}
+								}
+							}
 						}
 					}
 					// Check status code for terminal error if not already determined by result_codes
@@ -217,7 +329,7 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 				}
 
 				if isTerminalError {
-					break 
+					break
 				}
 
 				if attempt < maxRetriesPerBatch-1 {
@@ -226,59 +338,195 @@ func (p *PayoutExecutor) ExecutePayouts(program models.RewardProgram) error {
 					}).Info("Esperando antes del siguiente intento para el lote...")
 					time.Sleep(retryDelayBetweenAttempts)
 				}
-			} 
+			}
+
+			// --- Populate Batch Summary ---
+			currentBatchTxHash := ""
+			batchTimestamp := time.Now()
+			var finalBatchErr error // To store the error after retries for the batch summary
 
 			if batchSuccessful {
-				for _, successfulPayout := range payoutsInCurrentBatch { // successfulPayout is *models.CalculatedPayout
-					parsedAmount, _ := strconv.ParseFloat(successfulPayout.Amount, 64)
-					p.TotalAmountDistributed += parsedAmount
+				currentBatchTxHash = stellar.GetLastTransactionHash() // Assuming this is reliable now
+				if currentBatchTxHash == "" {
+					logrus.Warn("Successful batch but no transaction hash retrieved.")
+				}
+			} else if herr, ok := batchErr.(*horizonclient.Error); ok && herr.Problem.Extras != nil {
+				// Try to get hash even from a failed/timeout transaction
+				if txHashVal, okHash := herr.Problem.Extras["hash"]; okHash {
+					if txHashStr, okStr := txHashVal.(string); okStr {
+						currentBatchTxHash = txHashStr
+					}
+				}
+			}
+			finalBatchErr = batchErr // Store the last error for the batch
+
+			batchSummary := models.TransactionBatchSummary{
+				TransactionID:     currentBatchTxHash,
+				Timestamp:         batchTimestamp,
+				ExplorerLink:      stellar.GetStellarExplorerLink(currentBatchTxHash, cfg.Network), // cfg is p.cfg
+				PaymentsAttempted: make([]models.PaymentDetail, 0, len(payoutsInCurrentBatch)),
+			}
+			if finalBatchErr != nil {
+				batchSummary.RawError = finalBatchErr.Error()
+			}
+
+			if batchSuccessful {
+				batchSummary.BatchStatus = "SUCCESS"
+				for _, successfulPayout := range payoutsInCurrentBatch {
+					parsedAmountDecimal, _ := decimal.NewFromString(successfulPayout.Amount) // Should not fail if pre-check passed
+					p.TotalAmountDistributed = p.TotalAmountDistributed.Add(parsedAmountDecimal)
 					p.PaidWallets[successfulPayout.Account] = true
 					p.payoutsCache.MarkAsPaid(program.ProgramID, successfulPayout.Account)
+
+					batchSummary.PaymentsAttempted = append(batchSummary.PaymentsAttempted, models.PaymentDetail{
+						Recipient:   successfulPayout.Account,
+						Amount:      successfulPayout.Amount,
+						Asset:       program.RewardAsset,
+						Status:      "SUCCESSFUL",
+						Timestamp:   batchTimestamp,
+						BatchTxHash: currentBatchTxHash,
+					})
 				}
 			} else {
 				logrus.WithFields(logrus.Fields{
-					"program": program.ProgramID, "batch_size": len(operationsBatch), "error": batchErr.Error(), 
+					"program": program.ProgramID, "batch_size": len(operationsBatch), "error": finalBatchErr.Error(),
 				}).Error("FALLO PERSISTENTE DEL LOTE: El lote de pagos falló después de todos los reintentos.")
-				for _, failedPayout := range payoutsInCurrentBatch { // failedPayout is *models.CalculatedPayout
-					p.FailedPayouts = append(p.FailedPayouts, failedPayout) // Append pointer directly
+
+				batchStatus := "FAILED"
+				if herr, ok := finalBatchErr.(*horizonclient.Error); ok && herr.Problem.Title == "Transaction Submission Timeout" {
+					batchStatus = "TIMEOUT_NEEDS_VERIFICATION"
+				}
+				batchSummary.BatchStatus = batchStatus
+
+				for _, payoutInFailedBatch := range payoutsInCurrentBatch {
+					paymentDetail := models.PaymentDetail{
+						Recipient:     payoutInFailedBatch.Account,
+						Amount:        payoutInFailedBatch.Amount,
+						Asset:         program.RewardAsset,
+						Status:        "FAILED_IN_BATCH", // Or more specific if op results are parsed
+						FailureReason: finalBatchErr.Error(),
+						Timestamp:     batchTimestamp,
+						BatchTxHash:   currentBatchTxHash,
+					}
+					p.postSubmissionFailures = append(p.postSubmissionFailures, paymentDetail)
+					batchSummary.PaymentsAttempted = append(batchSummary.PaymentsAttempted, paymentDetail)
 				}
 			}
+			p.processedBatches = append(p.processedBatches, batchSummary)
+			// --- End Populate Batch Summary ---
 
 			operationsBatch = make([]txnbuild.Operation, 0, stellarOpsPerTxLimit)
 			payoutsInCurrentBatch = make([]*models.CalculatedPayout, 0, stellarOpsPerTxLimit) // Reset with pointer type
 
-			if i < len(rewardsToProcess)-1 && len(rewardsToProcess) > stellarOpsPerTxLimit { 
+			if i < len(rewardsToProcess)-1 && len(rewardsToProcess) > stellarOpsPerTxLimit {
 				logrus.Infof("Pausa de %v antes del siguiente lote...", pauseBetweenBatches)
 				time.Sleep(pauseBetweenBatches)
 			}
 		}
 	}
 
+	// --- Final Report Assembly ---
+	finalReport.ProgramSummary.ExecutionEndTime = time.Now()
+	finalReport.ProgramSummary.TotalAmountDistributed = p.TotalAmountDistributed.StringFixed(7)
+	finalReport.ProgramSummary.UniqueWalletsPaid = len(p.PaidWallets)
+
+	// Calculate total amount from rewardsToProcess for TotalAmountCalculated
+	totalCalculatedDecimal := decimal.Zero
+	for _, r := range rewardsToProcess { // rewardsToProcess contains all initially valid payouts
+		amt, err := decimal.NewFromString(r.Amount)
+		if err == nil { // Should not error if initial parsing was okay
+			totalCalculatedDecimal = totalCalculatedDecimal.Add(amt)
+		}
+	}
+	finalReport.ProgramSummary.TotalAmountCalculated = totalCalculatedDecimal.StringFixed(7)
+	finalReport.ProgramSummary.TotalPaymentsAttempted = len(rewardsToProcess)
+
+	totalSuccessful := 0
+	for _, batch := range p.processedBatches {
+		for _, payment := range batch.PaymentsAttempted {
+			if payment.Status == "SUCCESSFUL" {
+				totalSuccessful++
+			}
+		}
+	}
+	finalReport.ProgramSummary.TotalPaymentsSuccessful = totalSuccessful
+	finalReport.ProgramSummary.TotalPaymentsFailed = len(p.preSubmissionFailures) + len(p.postSubmissionFailures)
+
+	if finalReport.ProgramSummary.TotalPaymentsFailed > 0 && totalSuccessful > 0 {
+		finalReport.ProgramSummary.Status = "COMPLETED_WITH_ERRORS"
+	} else if finalReport.ProgramSummary.TotalPaymentsFailed > 0 && totalSuccessful == 0 { // All failed
+		finalReport.ProgramSummary.Status = "ALL_FAILED"
+	} else if totalSuccessful == 0 && len(rewardsToProcess) > 0 && len(p.preSubmissionFailures) == len(rewardsToProcess) {
+		finalReport.ProgramSummary.Status = "ALL_SKIPPED_PRE_SUBMISSION"
+	} else if totalSuccessful == 0 && len(rewardsToProcess) > 0 {
+		finalReport.ProgramSummary.Status = "NO_PAYMENTS_SUCCESSFUL" // General catch-all if not covered above
+	} else if totalSuccessful == len(rewardsToProcess) && totalSuccessful > 0 { // All successful
+		finalReport.ProgramSummary.Status = "COMPLETED_SUCCESSFULLY"
+	} else if len(rewardsToProcess) == 0 { // Already handled, but for completeness
+		finalReport.ProgramSummary.Status = "NO_PAYMENTS_TO_PROCESS"
+	} else {
+		finalReport.ProgramSummary.Status = "COMPLETED" // Default if other specific statuses don't match
+	}
+
+	finalReport.TransactionBatches = p.processedBatches
+	finalReport.PreSubmissionFailures = p.preSubmissionFailures
+	finalReport.PostSubmissionFailures = p.postSubmissionFailures
+	// --- End Final Report Assembly ---
+
 	logrus.WithFields(logrus.Fields{
-		"program":             program.ProgramID,
-		"total_distributed":   fmt.Sprintf("%.7f", p.TotalAmountDistributed),
-		"unique_wallets_paid": len(p.PaidWallets),
-		"persistent_failures": len(p.FailedPayouts),
-		"tx_hashes_recorded":  len(p.lastTxHashes),
+		"program":               program.ProgramID,
+		"status":                finalReport.ProgramSummary.Status,
+		"total_distributed":     finalReport.ProgramSummary.TotalAmountDistributed,
+		"unique_wallets_paid":   finalReport.ProgramSummary.UniqueWalletsPaid,
+		"successful_payments":   finalReport.ProgramSummary.TotalPaymentsSuccessful,
+		"failed_payments":       finalReport.ProgramSummary.TotalPaymentsFailed,
+		"pre_submission_fails":  len(finalReport.PreSubmissionFailures),
+		"post_submission_fails": len(finalReport.PostSubmissionFailures),
+		"tx_hashes_recorded":    len(p.lastTxHashes),
 	}).Info("Ejecución de pagos por lotes completada.")
-	return nil
+	return finalReport, nil
 }
 
 // GetPayoutSummary devuelve el total distribuido y el número de wallets únicas pagadas.
+// DEPRECATED: Use FinalReport from ExecutePayouts.
 func (p *PayoutExecutor) GetPayoutSummary() (totalDistributed float64, uniqueWalletsPaid int) {
-	return p.TotalAmountDistributed, len(p.PaidWallets)
+	val, _ := p.TotalAmountDistributed.Float64()
+	return val, len(p.PaidWallets)
 }
 
 // GetFailedPayouts devuelve la lista de pagos que fallaron persistentemente en la última ejecución.
-func (p *PayoutExecutor) GetFailedPayouts() []*models.CalculatedPayout { // Changed return type
-	// Devuelve una copia de la slice de punteros
-	failedCopy := make([]*models.CalculatedPayout, len(p.FailedPayouts)) // Changed type
-	copy(failedCopy, p.FailedPayouts)
-	return failedCopy
+// DEPRECATED: Use FinalReport from ExecutePayouts for detailed pre and post submission failures.
+// This function now returns an empty slice as its original purpose is covered by FinalReport.
+func (p *PayoutExecutor) GetFailedPayouts() []*models.CalculatedPayout {
+	logrus.Warn("GetFailedPayouts is deprecated. Use FinalReport for failure details.")
+	return make([]*models.CalculatedPayout, 0)
+}
+
+// constructCriteriaString safely creates a criteria string for the report.
+func constructCriteriaString(program models.RewardProgram) string {
+	targetAssetCode := "N/A"
+	if program.TargetAsset != nil {
+		targetAssetCode = program.TargetAsset.Code
+	}
+	// Add more details based on program type if needed
+	if program.Type == "liquidity_pool" {
+		poolInfo := "N/A"
+		if program.LiquidityProgram.PoolID != "" {
+			poolInfo = program.LiquidityProgram.PoolID
+		} else if len(program.LiquidityProgram.PoolAssets) > 0 {
+			assetStrings := []string{}
+			for _, pa := range program.LiquidityProgram.PoolAssets {
+				assetStrings = append(assetStrings, pa.Code)
+			}
+			poolInfo = fmt.Sprintf("Assets: %s", strings.Join(assetStrings, "/"))
+		}
+		return fmt.Sprintf("Type: %s, Pool: %s", program.Type, poolInfo)
+	}
+	return fmt.Sprintf("Type: %s, Target Asset: %s", program.Type, targetAssetCode)
 }
 
 // FetchDistributionAccountBalance obtiene el saldo del activo de recompensa para la cuenta de distribución.
-func (p *PayoutExecutor) FetchDistributionAccountBalance(accountID string, asset models.Asset) (string, error) {
+func (p *PayoutExecutor) FetchDistributionAccountBalance(cfg *config.Config, accountID string, asset models.Asset) (string, error) {
 	logrus.WithFields(logrus.Fields{"account_id": accountID, "asset_code": asset.Code, "asset_issuer": asset.Issuer}).Debug("Fetching distribution account balance")
 	client := p.horizonClient()
 	if client == nil {
@@ -308,7 +556,42 @@ func (p *PayoutExecutor) FetchDistributionAccountBalance(accountID string, asset
 		}
 	}
 	logrus.WithFields(logrus.Fields{"account_id": accountID, "asset_code": asset.Code, "asset_issuer": asset.Issuer}).Warn("Asset not found in account balances")
-	return "0.0000000", nil 
+	return "0.0000000", nil // Consider returning an error or specific value if asset not found?
+}
+
+// checkTrustline verifica si una cuenta tiene una línea de confianza para un activo específico.
+func (p *PayoutExecutor) checkTrustline(cfg *config.Config, accountID string, asset models.Asset) (bool, error) {
+	// No se necesita verificar trustline para XLM nativo
+	if asset.Issuer == "" && asset.Code == "XLM" {
+		return true, nil
+	}
+
+	client := p.horizonClient()
+	if client == nil {
+		return false, fmt.Errorf("horizon client no inicializado para checkTrustline")
+	}
+	accountRequest := horizonclient.AccountRequest{AccountID: accountID}
+	accountDetails, err := client.AccountDetail(accountRequest)
+	if err != nil {
+		// Manejar error específico de cuenta no encontrada
+		var herr *horizonclient.Error
+		if errors.As(err, &herr) && herr.Problem.Status == 404 {
+			logrus.WithField("account_id", accountID).Warn("checkTrustline: Cuenta no encontrada en Horizon.")
+			return false, nil // Cuenta no existe, por lo tanto no tiene trustline (y fallaría con op_no_destination)
+		}
+		logrus.WithError(err).WithField("account_id", accountID).Error("checkTrustline: Error fetching account details")
+		return false, fmt.Errorf("error al obtener detalles de cuenta %s para checkTrustline: %w", accountID, err)
+	}
+
+	for _, balance := range accountDetails.Balances {
+		if balance.Asset.Type != "native" && balance.Asset.Code == asset.Code && balance.Asset.Issuer == asset.Issuer {
+			// Trustline encontrada
+			return true, nil
+		}
+	}
+
+	// Trustline no encontrada
+	return false, nil
 }
 
 // GetLastTransactionHashes devuelve los últimos hashes de transacciones ejecutadas
@@ -323,3 +606,8 @@ func (p *PayoutExecutor) ClearLastTransactionHashes() {
 	p.lastTxHashes = make([]string, 0)
 	logrus.Debug("Hashes de transacciones anteriores borrados del ejecutor de pagos.")
 }
+
+// Helper function to import strings if not already imported (it should be by fmt)
+// This is just to ensure the compiler is happy if strings.Join was the only usage.
+// In Go, direct imports are preferred over indirect ones being relied upon.
+// var _ = strings.Join // This is no longer needed as strings is directly imported

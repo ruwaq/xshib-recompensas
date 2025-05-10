@@ -26,17 +26,17 @@ func (a Asset) ToAsset() txnbuild.Asset {
 
 // LiquidityProgramConfig define la configuración para recompensas de LP
 type LiquidityProgramConfig struct {
-	Enabled      bool    `json:"enabled"`
-	MinLPBalance string  `json:"min_lp_balance"`
-	PoolID       string  `json:"pool_id"`
-	PoolAssets   []Asset `json:"pool_assets"`
+	Enabled    bool    `json:"enabled"`
+	// MinLPBalance string  `json:"min_lp_balance"` // Removed as per user feedback
+	PoolID     string  `json:"pool_id"`
+	PoolAssets []Asset `json:"pool_assets"`
 }
 
 // HoldingProgramConfig define la configuración para recompensas de holders
 type HoldingProgramConfig struct {
-	Enabled      bool   `json:"enabled"`
-	MinBalance   int    `json:"min_balance"`
-	DurationDays int    `json:"duration_days"`
+	Enabled      bool `json:"enabled"`
+	// MinBalance   int  `json:"min_balance"` // Removed as per user feedback
+	DurationDays int  `json:"duration_days"` // Retained as it's a different concept
 }
 
 // RewardProgram representa un programa de recompensas individual
@@ -55,7 +55,6 @@ type RewardProgram struct {
 	DistributionAccountPublicKey string                 `json:"distribution_account_public_key"`
 	DistributionAccountSecretKey string                 `json:"distribution_account_secret_key"` // Load from config.json as requested
 	IsActive                     bool                   `json:"is_active"`
-	CalculationFrequency         string                 `json:"calculation_frequency"`
 	PayoutFrequency              string                 `json:"payout_frequency"`
 	Memo                         string                 `json:"memo"`
 	TotalRewardAmountPerPayout   string                 `json:"total_reward_amount_per_payout"`
@@ -71,18 +70,18 @@ type RewardProgram struct {
 
 // StellarExpertAssetInfo represents the asset information from StellarExpert API
 type StellarExpertAssetInfo struct {
-	Asset         string              `json:"asset"` // Format: CODE-ISSUER or XLM
-	TradedAmount  int64               `json:"traded_amount"` // in stroops
-	PaymentsAmount int64              `json:"payments_amount"` // in stroops
-	Created       int64               `json:"created"`       // Unix timestamp
-	Supply        int64               `json:"supply"`        // Total issued supply
-	Trustlines    *TrustlinesInfo     `json:"trustlines,omitempty"`
-	Trades        int64               `json:"trades"`
-	Payments      int64               `json:"payments"`
-	Domain        string              `json:"domain,omitempty"`
-	TomlInfo      *map[string]interface{} `json:"tomlInfo,omitempty"` // Generic map for TOML info
-	Rating        *AssetRatingInfo    `json:"rating,omitempty"`
-	PagingToken   string              `json:"paging_token"`
+	Asset          string                  `json:"asset"` // Format: CODE-ISSUER or XLM
+	TradedAmount   int64                   `json:"traded_amount"`   // in stroops
+	PaymentsAmount int64                   `json:"payments_amount"` // in stroops
+	Created        int64                   `json:"created"`         // Unix timestamp
+	Supply         int64                   `json:"supply"`          // Total issued supply
+	Trustlines     *TrustlinesInfo         `json:"trustlines,omitempty"`
+	Trades         int64                   `json:"trades"`
+	Payments       int64                   `json:"payments"`
+	Domain         string                  `json:"domain,omitempty"`
+	TomlInfo       *map[string]interface{} `json:"tomlInfo,omitempty"` // Generic map for TOML info
+	Rating         *AssetRatingInfo        `json:"rating,omitempty"`
+	PagingToken    string                  `json:"paging_token"`
 }
 
 // TrustlinesInfo represents trustline counts for an asset from StellarExpert
@@ -150,14 +149,14 @@ type EmbeddedStellarExpertAssetHolderRecords struct {
 
 // HorizonLiquidityPool represents a single liquidity pool from the Horizon API
 type HorizonLiquidityPool struct {
-	ID             string              `json:"id"`
-	PagingToken    string              `json:"paging_token"`
-	FeeBP          int32               `json:"fee_bp"` // Fee in basis points
-	Type           string              `json:"type"`
-	TotalTrustlines string             `json:"total_trustlines"` // String because Horizon often uses strings for numbers
-	TotalShares    string              `json:"total_shares"`   // String
-	Reserves       []HorizonPoolReserve `json:"reserves"`
-	Links          struct {
+	ID              string               `json:"id"`
+	PagingToken     string               `json:"paging_token"`
+	FeeBP           int32                `json:"fee_bp"` // Fee in basis points
+	Type            string               `json:"type"`
+	TotalTrustlines string               `json:"total_trustlines"` // String because Horizon often uses strings for numbers
+	TotalShares     string               `json:"total_shares"`     // String
+	Reserves        []HorizonPoolReserve `json:"reserves"`
+	Links           struct {
 		Self struct {
 			Href string `json:"href"`
 		} `json:"self"`

@@ -17,25 +17,34 @@ var runCmd = &cobra.Command{
 	Long: `Este comando inicia el planificador de tareas para cálculos y pagos automáticos
 y mantiene la aplicación corriendo en primer plano. Usa Ctrl+C para detenerlo.
 Los logs se seguirán mostrando en la consola y guardando en el archivo de log.`,
-	Run: func(cmd *cobra.Command, args []string) {
-		// Note: Initialization (config, scheduler start, etc.) happens in main.go *before* Execute() is called.
-		// This command's primary job is to keep the main goroutine alive after initialization.
-		_ = getAppContext() // Call to ensure context is initialized, but ignore the return value.
+	RunE: persistentRunE, // Use the shared persistent run function
+}
 
-		logrus.Infof("Sistema iniciado en modo 'run'. El planificador está activo. Presiona Ctrl+C para salir.")
-		fmt.Printf("\n%s[%s Sistema en ejecución. Presiona Ctrl+C para detener. %s]%s\n", colorBold, colorGreen, colorReset, colorBold)
+// persistentRunE is the actual logic for keeping the application alive.
+// It can be called by rootCmd (as default action) or by runCmd.
+func persistentRunE(cmd *cobra.Command, args []string) error {
+	// Initialization (config, scheduler start, etc.) happens in main.go *before* Execute() is called.
+	// This function's primary job is to keep the main goroutine alive after initialization.
+	// getAppContext() // Call to ensure context is initialized, though it's already set in rootCmd.Execute
+	
+	// Log that the system is in persistent run mode.
+	// The specific command name can be obtained from cmd.Use
+	logrus.Infof("Sistema iniciado en modo '%s'. El planificador está activo. Presiona Ctrl+C para salir.", cmd.Use)
+	if cmd.Use == "rewards-cli" { // If it's the root command
+		fmt.Printf("\n%s[%s Sistema en ejecución (modo por defecto). Presiona Ctrl+C para detener. %s]%s\n", colorBold, colorGreen, colorReset, colorBold)
+	} else { // If it's the 'run' command
+		fmt.Printf("\n%s[%s Sistema en ejecución (comando 'run'). Presiona Ctrl+C para detener. %s]%s\n", colorBold, colorGreen, colorReset, colorBold)
+	}
 
-		// Block indefinitely. The signal handler set up in main.go will catch SIGINT/SIGTERM
-		// and perform cleanup before exiting.
-		// We create a separate channel here just for blocking this specific command's Run function.
-		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-		<-quit // Wait for a termination signal
+	// Block indefinitely. The signal handler set up in main.go will catch SIGINT/SIGTERM
+	// and perform cleanup before exiting.
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit // Wait for a termination signal
 
-		// Signal received, the main signal handler should already be cleaning up.
-		logrus.Info("Señal de detención recibida en el comando 'run', permitiendo que el manejador principal termine.")
-		// No need to call os.Exit(0) here, let the main handler do it.
-	},
+	// Signal received, the main signal handler should already be cleaning up.
+	logrus.Infof("Señal de detención recibida en el comando '%s', permitiendo que el manejador principal termine.", cmd.Use)
+	return nil // Return nil to indicate successful execution of this command's lifecycle
 }
 
 func init() {

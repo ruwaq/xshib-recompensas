@@ -33,7 +33,7 @@ func isLiquidityProgramEnabled(lp models.LiquidityProgramConfig) bool {
 // isHoldingProgramEnabled checks if the HP config is valid and enabled.
 // (Copied from main.go)
 func isHoldingProgramEnabled(hp models.HoldingProgramConfig) bool {
-	return hp.Enabled && (hp.MinBalance > 0 || hp.DurationDays > 0)
+	return hp.Enabled // A holding program is enabled if its "enabled" flag is true. DurationDays can be 0.
 }
 
 // selectProgramInteractive prompts the user to select an active program using promptui.

@@ -17,10 +17,14 @@ var (
 		Long: `Interfaz de línea de comandos (CLI) para monitorear y controlar
 el sistema de recompensas Stellar.
 
+Si no se especifica ningún subcomando, el sistema se iniciará en modo de ejecución continua
+(equivalente a 'rewards-cli run').
+
 Use los subcomandos para interactuar con el sistema.`,
 		Version: "0.1.0", // Added version
 		// SilenceUsage is recommended for CLIs when errors occur
 		SilenceUsage: true,
+		RunE:         persistentRunE, // Default to persistent run mode
 	}
 	// appCtx will hold the application context, needs to be initialized in main.go
 	// This is a simple way; dependency injection might be better for larger apps.

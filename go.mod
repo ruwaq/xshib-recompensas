@@ -6,12 +6,15 @@ require (
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/joho/godotenv v1.5.1
 	github.com/manifoldco/promptui v0.9.0
+	github.com/olekukonko/tablewriter v0.0.5 // Added for UI summary tables
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/sirupsen/logrus v1.9.3
 	github.com/spf13/cobra v1.9.1
 	github.com/spf13/viper v1.20.1
 	github.com/stellar/go v0.0.0-20250424183418-116aa946fb47
 )
+
+require github.com/shopspring/decimal v1.4.0
 
 require (
 	github.com/ajg/form v1.5.1 // indirect
@@ -28,6 +31,7 @@ require (
 	github.com/jarcoal/httpmock v1.4.0 // indirect
 	github.com/klauspost/compress v1.18.0 // indirect
 	github.com/manucorporat/sse v0.0.0-20160126180136-ee05b128a739 // indirect
+	github.com/mattn/go-runewidth v0.0.9 // indirect
 	github.com/pelletier/go-toml/v2 v2.2.4 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect

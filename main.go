@@ -7,9 +7,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strings" // Added for string manipulation in summary
+
+	// "strings" // No longer needed after removing old printPayoutSummary
 	"syscall"
 	"time"
+
+	"sync" // Added for Mutex
 
 	"github.com/joho/godotenv"
 	"github.com/munay/xshib-rewards-system/appcontext" // Using the new appcontext package
@@ -20,8 +23,8 @@ import (
 	"github.com/munay/xshib-rewards-system/rewards"
 	"github.com/munay/xshib-rewards-system/scheduler"
 	"github.com/munay/xshib-rewards-system/stellar"
-	// "github.com/munay/xshib-rewards-system/ui" // No longer directly used here
-	"sync"                         // Added for Mutex
+	"github.com/munay/xshib-rewards-system/ui" // Import for PrintFinalReport
+
 	"github.com/fsnotify/fsnotify" // Added for file watching
 	"github.com/sirupsen/logrus"
 )
@@ -72,12 +75,12 @@ func main() {
 	horizonClientGetter := stellar.GetHorizonClient
 	payoutsCacheInstance := models.NewPayoutsCache()
 	calculatorInstance := rewards.NewCalculator(cfg, horizonClientGetter, payoutsCacheInstance)
-	payoutExecutorInstance := rewards.NewPayoutExecutor(cfg, horizonClientGetter, payoutsCacheInstance)
+	payoutExecutorInstance := rewards.NewPayoutExecutor(horizonClientGetter, payoutsCacheInstance)
 	schedulerInstance := scheduler.NewScheduler()
 
 	// Initialize globalAppCtx
 	globalAppCtx = &appcontext.AppContext{
-		Config:         cfg, // Initial config
+		Config:         cfg,
 		Calculator:     calculatorInstance,
 		PayoutExecutor: payoutExecutorInstance,
 		Scheduler:      schedulerInstance,
@@ -86,7 +89,7 @@ func main() {
 	}
 
 	logrus.Info("Iniciando ciclo inicial de cálculo y pago inmediato...")
-	initialRunPrograms(globalAppCtx) // Run once immediately
+	initialRunPrograms(globalAppCtx)
 	logrus.Info("Ciclo inicial de cálculo y pago inmediato completado.")
 
 	globalAppCtx.Scheduler.Start()
@@ -112,8 +115,8 @@ func logInitialConfigDebug(cfg *config.Config) {
 		logrus.Infof("  IsActive (config): %v", p.IsActive)
 		logrus.Infof("  Liquidity Program Enabled (logic): %v (Enabled: %v, PoolID: '%s', PoolAssets > 0: %v)",
 			isLPEnabled, p.LiquidityProgram.Enabled, p.LiquidityProgram.PoolID, len(p.LiquidityProgram.PoolAssets) > 0)
-		logrus.Infof("  Holding Program Enabled (logic): %v (Enabled: %v, MinBalance > 0: %v, DurationDays > 0: %v)",
-			isHPEnabled, p.HoldingProgram.Enabled, p.HoldingProgram.MinBalance > 0, p.HoldingProgram.DurationDays > 0)
+		logrus.Infof("  Holding Program Enabled (logic): %v (Enabled: %v, DurationDays > 0: %v)", // Removed MinBalance check
+			isHPEnabled, p.HoldingProgram.Enabled, p.HoldingProgram.DurationDays > 0)
 		logrus.Infof("  Programa considerado 'Activo' por la lógica: %v", isProgramTrulyActive)
 		if isProgramTrulyActive {
 			activeCount++
@@ -157,7 +160,18 @@ func cleanup(logFileToClose *os.File, appCtx *appcontext.AppContext) {
 	if logFileToClose != nil {
 		logrus.Debug("Cerrando el archivo de log...")
 		logFileToClose.Close()
-		fmt.Println("INFO: Archivo de log cerrado.") 
+		fmt.Println("INFO: Archivo de log cerrado.")
+	}
+	// Cancelar temporizador de reactivación si existe
+	if appCtx != nil {
+		appCtx.StandbyMutex.Lock()
+		if appCtx.StandbyWakeupTimer != nil {
+			logrus.Debug("Cancelando temporizador de reactivación pendiente...")
+			appCtx.StandbyWakeupTimer.Stop()
+			appCtx.StandbyWakeupTimer = nil
+			logrus.Info("Temporizador de reactivación cancelado.")
+		}
+		appCtx.StandbyMutex.Unlock()
 	}
 	logrus.Info("Limpieza completada.")
 }
@@ -178,7 +192,7 @@ func isLiquidityProgramEnabled(lp models.LiquidityProgramConfig) bool {
 }
 
 func isHoldingProgramEnabled(hp models.HoldingProgramConfig) bool {
-	return hp.Enabled && (hp.MinBalance > 0 || hp.DurationDays > 0)
+	return hp.Enabled // A holding program is enabled if its "enabled" flag is true. DurationDays can be 0.
 }
 
 func reloadConfigAndReschedule(appCtx *appcontext.AppContext) {
@@ -198,21 +212,31 @@ func reloadConfigAndReschedule(appCtx *appcontext.AppContext) {
 
 	if string(currentJSON) != string(newJSON) {
 		logrus.Warn("WATCHER: Cambio detectado en config.json. Recargando y re-planificando...")
-		appCtx.Config = newCfg 
+		appCtx.Config = newCfg
 		appCtx.Calculator.UpdateConfig(appCtx.Config)
-		appCtx.PayoutExecutor.UpdateConfig(appCtx.Config)
+		// appCtx.PayoutExecutor.UpdateConfig(appCtx.Config) // Removed this line
 		logrus.Info("WATCHER: Servicios actualizados con la nueva configuración.")
 
 		if appCtx.Scheduler != nil {
-			appCtx.Scheduler.Stop() 
-			logrus.Info("WATCHER: Tareas antiguas detenidas.")
+			// Cancelar temporizador de reactivación antes de detener el scheduler
+			appCtx.StandbyMutex.Lock()
+			if appCtx.StandbyWakeupTimer != nil {
+				logrus.Debug("WATCHER: Cancelando temporizador de reactivación pendiente antes de recargar.")
+				appCtx.StandbyWakeupTimer.Stop()
+				appCtx.StandbyWakeupTimer = nil
+			}
+			appCtx.StandbyMutex.Unlock()
+
+			appCtx.Scheduler.Stop()
+			logrus.Info("WATCHER: Tareas antiguas detenidas y temporizador de reactivación cancelado.")
 		} else {
 			logrus.Warn("WATCHER: El planificador no estaba inicializado al intentar detener tareas.")
-			return 
+			return
 		}
+		// Start se llama aquí, luego scheduleTasks decidirá si debe permanecer activo o entrar en espera
 		appCtx.Scheduler.Start()
 		logrus.Info("WATCHER: Planificador (re)iniciado.")
-		scheduleTasks(appCtx) 
+		scheduleTasks(appCtx) // scheduleTasks ahora maneja la lógica de espera
 		logrus.Info("WATCHER: Todas las tareas re-planificadas según la nueva configuración.")
 	} else {
 		logrus.Info("WATCHER: config.json modificado pero sin cambios detectados en el contenido relevante.")
@@ -232,14 +256,14 @@ func watchConfig(appCtx *appcontext.AppContext) {
 			case event, ok := <-configWatcher.Events:
 				if !ok {
 					logrus.Warn("Canal de eventos del watcher de configuración cerrado.")
-					return 
+					return
 				}
 				if (event.Op.Has(fsnotify.Write) || event.Op.Has(fsnotify.Create)) && event.Name == "config.json" {
 					logrus.Infof("WATCHER: Detectado evento de escritura/creación para config.json: %s", event.Op.String())
 					reloadMutex.Lock()
 					if !reloadScheduled {
 						reloadScheduled = true
-						reloadMutex.Unlock() 
+						reloadMutex.Unlock()
 						time.AfterFunc(reloadDebounce, func() {
 							reloadConfigAndReschedule(appCtx)
 							reloadMutex.Lock()
@@ -248,14 +272,14 @@ func watchConfig(appCtx *appcontext.AppContext) {
 						})
 						logrus.Debugf("WATCHER: Recarga de configuración programada en %v", reloadDebounce)
 					} else {
-						reloadMutex.Unlock() 
+						reloadMutex.Unlock()
 						logrus.Debug("WATCHER: Evento de escritura ignorado, recarga ya programada (debounce).")
 					}
 				}
 			case err, ok := <-configWatcher.Errors:
 				if !ok {
 					logrus.Warn("Canal de errores del watcher de configuración cerrado.")
-					return 
+					return
 				}
 				logrus.WithError(err).Error("Error recibido del watcher de configuración.")
 			}
@@ -265,63 +289,18 @@ func watchConfig(appCtx *appcontext.AppContext) {
 	if err != nil {
 		logrus.WithError(err).Error("Error al añadir config.json al watcher. La recarga automática estará desactivada.")
 		configWatcher.Close()
-		configWatcher = nil 
+		configWatcher = nil
 	} else {
 		logrus.Info("Watcher iniciado para config.json. Los cambios se detectarán automáticamente.")
 	}
 }
 
-// printPayoutSummary imprime un resumen de la ejecución de pagos.
+// printPayoutSummary is now replaced by ui.PrintFinalReport
+/*
 func printPayoutSummary(appCtx *appcontext.AppContext, programName, programID, runType string) {
-	totalDistributed, uniqueWalletsPaid := appCtx.PayoutExecutor.GetPayoutSummary()
-	failedPayouts := appCtx.PayoutExecutor.GetFailedPayouts()
-	successfulTxHashes := appCtx.PayoutExecutor.GetLastTransactionHashes()
-
-	// Logrus for detailed file logging
-	logFields := logrus.Fields{
-		"program_name":        programName,
-		"program_id":          programID,
-		"run_type":            runType,
-		"total_distributed":   fmt.Sprintf("%.7f", totalDistributed),
-		"unique_wallets_paid": uniqueWalletsPaid,
-		"successful_tx_count": len(successfulTxHashes),
-		"failed_payout_count": len(failedPayouts),
-	}
-	logrus.WithFields(logFields).Info("Resumen de Ejecución de Pagos")
-
-	// fmt.Printf for clear console output
-	fmt.Printf("\n%s--- Resumen de Pagos para: %s (%s) [%s] ---%s\n", ColorBold, programName, programID, strings.ToUpper(runType), ColorReset)
-	fmt.Printf("%s  Total Distribuido: %s%.7f%s\n", ColorGreen, ColorBold, totalDistributed, ColorReset)
-	fmt.Printf("%s  Billeteras Únicas Pagadas: %s%d%s\n", ColorGreen, ColorBold, uniqueWalletsPaid, ColorReset)
-
-	if len(successfulTxHashes) > 0 {
-		fmt.Printf("%s  Transacciones Exitosas (%d):%s\n", ColorGreen, len(successfulTxHashes), ColorReset)
-		for i, txHash := range successfulTxHashes {
-			link := stellar.GetStellarExplorerLink(txHash, appCtx.Config.Network)
-			fmt.Printf("    %sTx %d:%s %s%s%s (%s)\n", ColorCyan, i+1, ColorReset, ColorYellow, txHash, ColorReset, link)
-		}
-	} else {
-		// Only print "no successful transactions" if there were payouts attempted but none succeeded.
-		// If GetRewards was empty, PayoutExecutor might not even run.
-		// We can infer if payouts were attempted if totalDistributed is 0 AND (uniqueWalletsPaid is 0 AND len(failedPayouts) > 0)
-		// Or more simply, if there were payouts to process initially.
-		// This check is tricky here without knowing if ExecutePayouts was called with non-empty rewards.
-		// For now, just state no successful TXs if the list is empty.
-		fmt.Printf("%s  Transacciones Exitosas: %s0%s\n", ColorYellow, ColorBold, ColorReset)
-	}
-
-	if len(failedPayouts) > 0 {
-		fmt.Printf("%s  Pagos Fallidos Persistentemente (%d):%s\n", ColorRed, len(failedPayouts), ColorReset)
-		logrus.Warnf("[%s] %d pagos fallidos persistentemente para %s (%s)", strings.ToUpper(runType), len(failedPayouts), programName, programID)
-		for _, fp := range failedPayouts {
-			fmt.Printf("    %sCuenta:%s %s, %sMonto:%s %s\n", ColorRed, ColorReset, fp.Account, ColorRed, ColorReset, fp.Amount)
-			logrus.Warnf("[%s] Fallo: Cuenta %s, Monto %s", strings.ToUpper(runType), fp.Account, fp.Amount)
-		}
-	} else {
-		fmt.Printf("%s  Pagos Fallidos Persistentemente: %s0%s\n", ColorGreen, ColorBold, ColorReset)
-	}
-	fmt.Printf("%s----------------------------------------------------%s\n\n", ColorBold, ColorReset)
+	// ... old content ...
 }
+*/
 
 func scheduleTasks(appCtx *appcontext.AppContext) {
 	logrus.Info("Planificando tareas de cálculo y pago...")
@@ -332,84 +311,80 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 		isProgramTrulyActive := program.IsActive && (isLPEnabled || isHPEnabled)
 
 		if isProgramTrulyActive {
-			programForCalc := program
-			calcTaskID := programForCalc.ProgramID + "_calc"
+			programForRun := program                   // Use a new variable for the closure
+			taskID := programForRun.ProgramID + "_run" // Combined task ID
 			appCtx.Scheduler.AddTask(
-				calcTaskID,
-				programForCalc.CalculationFrequency,
+				taskID,
+				programForRun.PayoutFrequency, // Use PayoutFrequency for the combined task
 				func() {
 					appCtx.ExecutionLock.Lock()
 					defer appCtx.ExecutionLock.Unlock()
-					logrus.Infof("LOCK ACQUIRED for calculation task: %s", programForCalc.ProgramID)
-					currentConfig := appCtx.Config 
-					var latestProgramDetails models.RewardProgram
-					found := false
-					for _, p := range currentConfig.RewardPrograms { 
-						if p.ProgramID == programForCalc.ProgramID {
-							latestProgramDetails = p 
-							found = true
-							break
-						}
-					}
-					if !found {
-						logrus.Errorf("Program %s no encontrado en la configuración actual para la tarea de cálculo programada. Saltando.", programForCalc.ProgramID)
-						return 
-					}
-					lpEnabled := isLiquidityProgramEnabled(latestProgramDetails.LiquidityProgram)
-					hpEnabled := isHoldingProgramEnabled(latestProgramDetails.HoldingProgram)
-					if !latestProgramDetails.IsActive || (!lpEnabled && !hpEnabled) {
-						logrus.Infof("Programa %s ya no está activo en la configuración actual. Saltando tarea de cálculo programada.", latestProgramDetails.ProgramID)
-						return 
-					}
-					logrus.Infof("Ejecutando cálculo de recompensas programado para: %s (%s) usando cuenta de distribución: %s...", latestProgramDetails.ProjectName, latestProgramDetails.ProgramID, latestProgramDetails.DistributionAccountPublicKey[:12])
-					err := appCtx.Calculator.CalculateRewards(latestProgramDetails) 
-					if err != nil {
-						logrus.WithFields(logrus.Fields{"program_id": latestProgramDetails.ProgramID, "project": latestProgramDetails.ProjectName, "error": err}).Error("Error durante el cálculo de recompensas programado")
-					} else {
-						logrus.Infof("Cálculo de recompensas programado completado exitosamente para: %s (%s)", latestProgramDetails.ProjectName, latestProgramDetails.ProgramID)
-					}
-					logrus.Infof("LOCK RELEASED for calculation task: %s", programForCalc.ProgramID)
-				},
-			)
-			logrus.Infof("Tarea '%s' planificada con frecuencia '%s'.", calcTaskID, programForCalc.CalculationFrequency)
-			scheduledCount++
+					logrus.Infof("LOCK ACQUIRED for combined task: %s", programForRun.ProgramID)
 
-			programForPayout := program
-			payoutTaskID := programForPayout.ProgramID + "_payout"
-			appCtx.Scheduler.AddTask(
-				payoutTaskID,
-				programForPayout.PayoutFrequency,
-				func() {
-					appCtx.ExecutionLock.Lock()
-					defer appCtx.ExecutionLock.Unlock()
-					logrus.Infof("LOCK ACQUIRED for payout task: %s", programForPayout.ProgramID)
-					currentConfig := appCtx.Config 
-					var latestProgramDetails models.RewardProgram
-					found := false
-					for _, p := range currentConfig.RewardPrograms { 
-						if p.ProgramID == programForPayout.ProgramID {
-							latestProgramDetails = p 
-							found = true
+					// --- Start Calculation Logic ---
+					currentConfigCalc := appCtx.Config
+					var latestProgramDetailsCalc models.RewardProgram
+					foundCalc := false
+					for _, p := range currentConfigCalc.RewardPrograms {
+						if p.ProgramID == programForRun.ProgramID {
+							latestProgramDetailsCalc = p
+							foundCalc = true
 							break
 						}
 					}
-					if !found {
-						logrus.Errorf("Programa %s no encontrado en la configuración actual para la tarea de pago programada. Saltando.", programForPayout.ProgramID)
-						return 
+					if !foundCalc {
+						logrus.Errorf("Program %s no encontrado en la configuración actual para cálculo. Saltando.", programForRun.ProgramID)
+						return
 					}
-					lpEnabled := isLiquidityProgramEnabled(latestProgramDetails.LiquidityProgram)
-					hpEnabled := isHoldingProgramEnabled(latestProgramDetails.HoldingProgram)
-					if !latestProgramDetails.IsActive || (!lpEnabled && !hpEnabled) {
-						logrus.Infof("Programa %s ya no está activo en la configuración actual. Saltando tarea de pago programada.", latestProgramDetails.ProgramID)
-						return 
+					lpEnabledCalc := isLiquidityProgramEnabled(latestProgramDetailsCalc.LiquidityProgram)
+					hpEnabledCalc := isHoldingProgramEnabled(latestProgramDetailsCalc.HoldingProgram)
+					if !latestProgramDetailsCalc.IsActive || (!lpEnabledCalc && !hpEnabledCalc) {
+						logrus.Infof("Programa %s ya no está activo para cálculo. Saltando.", latestProgramDetailsCalc.ProgramID)
+						return
 					}
-					if latestProgramDetails.DistributionAccountSecretKey == "" {
-						logrus.Errorf("Clave secreta para el programa %s (%s) no encontrada en la configuración cargada. Saltando tarea de pago programada.", latestProgramDetails.ProjectName, latestProgramDetails.ProgramID)
-						return 
+					logrus.Infof("Ejecutando cálculo de recompensas para: %s (%s) usando cuenta: %s...", latestProgramDetailsCalc.ProjectName, latestProgramDetailsCalc.ProgramID, latestProgramDetailsCalc.DistributionAccountPublicKey[:12])
+					// Capture skippedDetails and counts from CalculateRewards
+					_, skippedCalcDetails, initialConsideredScheduled, eligibleScheduled, errCalc := appCtx.Calculator.CalculateRewards(latestProgramDetailsCalc)
+					if errCalc != nil {
+						logrus.WithFields(logrus.Fields{"program_id": latestProgramDetailsCalc.ProgramID, "project": latestProgramDetailsCalc.ProjectName, "error": errCalc}).Error("Error durante el cálculo de recompensas")
+						// If calculation fails, we might want to create a minimal report to show skips if any, or just log.
+						// For now, if calc fails, payout won't run, so we won't have a full PayoutExecutor report.
+						// Consider creating a basic report here if errCalc != nil and skippedCalcDetails is not empty.
+					} else {
+						logrus.Infof("Cálculo de recompensas completado para: %s (%s)", latestProgramDetailsCalc.ProjectName, latestProgramDetailsCalc.ProgramID)
 					}
-					logrus.Infof("Ejecutando pagos de recompensas programados para: %s (%s) desde cuenta de distribución: %s...", latestProgramDetails.ProjectName, latestProgramDetails.ProgramID, latestProgramDetails.DistributionAccountPublicKey[:12])
-					appCtx.PayoutExecutor.ClearLastTransactionHashes() 
-					pendingRewardsScheduled := appCtx.PayoutsCache.GetRewards(latestProgramDetails.ProgramID)
+					// --- End Calculation Logic ---
+
+					// --- Start Payout Logic ---
+					currentConfigPayout := appCtx.Config // Re-fetch config in case it changed during a long calculation
+					var latestProgramDetailsPayout models.RewardProgram
+					foundPayout := false
+					for _, p := range currentConfigPayout.RewardPrograms {
+						if p.ProgramID == programForRun.ProgramID {
+							latestProgramDetailsPayout = p
+							foundPayout = true
+							break
+						}
+					}
+					if !foundPayout {
+						logrus.Errorf("Program %s no encontrado en la configuración actual para pago. Saltando.", programForRun.ProgramID)
+						return
+					}
+					lpEnabledPayout := isLiquidityProgramEnabled(latestProgramDetailsPayout.LiquidityProgram)
+					hpEnabledPayout := isHoldingProgramEnabled(latestProgramDetailsPayout.HoldingProgram)
+
+					if !latestProgramDetailsPayout.IsActive || (!lpEnabledPayout && !hpEnabledPayout) {
+						logrus.Infof("Programa %s ya no está activo para pago. Saltando.", latestProgramDetailsPayout.ProgramID)
+						return
+					}
+					if latestProgramDetailsPayout.DistributionAccountSecretKey == "" {
+						logrus.Errorf("Clave secreta para %s (%s) no encontrada. Saltando pago.", latestProgramDetailsPayout.ProjectName, latestProgramDetailsPayout.ProgramID)
+						return
+					}
+
+					logrus.Infof("Ejecutando pagos de recompensas para: %s (%s) desde cuenta: %s...", latestProgramDetailsPayout.ProjectName, latestProgramDetailsPayout.ProgramID, latestProgramDetailsPayout.DistributionAccountPublicKey[:12])
+					appCtx.PayoutExecutor.ClearLastTransactionHashes()
+					pendingRewardsScheduled := appCtx.PayoutsCache.GetRewards(latestProgramDetailsPayout.ProgramID)
 					unpaidRewardsScheduledExist := false
 					for _, r := range pendingRewardsScheduled {
 						if !r.Paid {
@@ -418,29 +393,150 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 						}
 					}
 					if !unpaidRewardsScheduledExist {
-						logrus.Infof("No hay recompensas pendientes de pago para el programa %s en esta ejecución programada.", latestProgramDetails.ProjectName)
-						// Still print summary in case previous runs had issues that are now resolved or if user wants to see "0 payouts"
-						printPayoutSummary(appCtx, latestProgramDetails.ProjectName, latestProgramDetails.ProgramID, "Scheduled Run")
-						return 
+						logrus.Infof("No hay recompensas pendientes de pago para %s en esta ejecución.", latestProgramDetailsPayout.ProjectName)
+						// Consider if a minimal report should still be shown or logged
+						// For now, if no unpaid, we don't call ExecutePayouts, so no FinalReport to print.
+						// If ExecutePayouts was called and returned a report indicating no payouts, that would be printed.
+						// However, we might still want to show calculation skips if any.
+						// Let's assume if no unpaid rewards, we still want to show a report if there were calc skips.
+						// This part needs careful thought on what to display if payouts are skipped.
+						// For now, if no unpaid rewards, we create a minimal report with calc skips.
+						minimalReport := models.FinalReport{
+							ProgramSummary: models.ProgramExecutionSummary{
+								ProgramID:                   latestProgramDetailsPayout.ProgramID,
+								ProgramName:                 latestProgramDetailsPayout.ProjectName,
+								RewardAsset:                 latestProgramDetailsPayout.RewardAsset,
+								ExecutionStartTime:          time.Now(), // Or a more relevant start time
+								Status:                      "NO_UNPAID_REWARDS_TO_PROCESS",
+								TotalParticipantsConsidered: initialConsideredScheduled,
+								TotalParticipantsEligible:   eligibleScheduled,
+							},
+							CalculationSkips: skippedCalcDetails, // Add calc skips
+						}
+						minimalReport.ProgramSummary.ExecutionEndTime = time.Now()
+						ui.PrintFinalReport(minimalReport, appCtx.Config.Network)
+						return
 					}
-					err := appCtx.PayoutExecutor.ExecutePayouts(latestProgramDetails) 
-					if err != nil {
-						logrus.WithFields(logrus.Fields{"program_id": latestProgramDetails.ProgramID, "project": latestProgramDetails.ProjectName, "error": err}).Error("Error general durante la ejecución de pagos programados")
+
+					payoutExecReport, errPayout := appCtx.PayoutExecutor.ExecutePayouts(appCtx.Config, latestProgramDetailsPayout)
+					if errPayout != nil {
+						logrus.WithFields(logrus.Fields{"program_id": latestProgramDetailsPayout.ProgramID, "project": latestProgramDetailsPayout.ProjectName, "error": errPayout}).Error("Error general durante la ejecución de pagos")
 					} else {
-						logrus.Infof("Proceso de ejecución de pagos programados completado para: %s (%s)", latestProgramDetails.ProjectName, latestProgramDetails.ProgramID)
-						// Summary is now printed by the dedicated function
+						logrus.Infof("Proceso de ejecución de pagos completado para: %s (%s)", latestProgramDetailsPayout.ProjectName, latestProgramDetailsPayout.ProgramID)
 					}
-					printPayoutSummary(appCtx, latestProgramDetails.ProjectName, latestProgramDetails.ProgramID, "Scheduled Run")
-					logrus.Infof("LOCK RELEASED for payout task: %s", programForPayout.ProgramID)
+					// Combine calculation skips with the payout execution report
+					payoutExecReport.CalculationSkips = skippedCalcDetails
+					// Populate participant counts from calculation phase
+					payoutExecReport.ProgramSummary.TotalParticipantsConsidered = initialConsideredScheduled
+					payoutExecReport.ProgramSummary.TotalParticipantsEligible = eligibleScheduled
+					
+					ui.PrintFinalReport(payoutExecReport, appCtx.Config.Network) // Use new summary printer
+					// Log ProgramSummary as structured JSON for monitoring
+					logrus.WithFields(logrus.Fields{
+						"program_id":     payoutExecReport.ProgramSummary.ProgramID,
+						"program_name":   payoutExecReport.ProgramSummary.ProgramName,
+						"status":         payoutExecReport.ProgramSummary.Status,
+						"start_time":     payoutExecReport.ProgramSummary.ExecutionStartTime,
+						"end_time":       payoutExecReport.ProgramSummary.ExecutionEndTime,
+						"total_calc":     payoutExecReport.ProgramSummary.TotalAmountCalculated,
+						"total_dist":     payoutExecReport.ProgramSummary.TotalAmountDistributed,
+						"wallets_paid":   payoutExecReport.ProgramSummary.UniqueWalletsPaid,
+						"attempted_pmt":  payoutExecReport.ProgramSummary.TotalPaymentsAttempted,
+						"successful_pmt": payoutExecReport.ProgramSummary.TotalPaymentsSuccessful,
+						"failed_pmt":     payoutExecReport.ProgramSummary.TotalPaymentsFailed,
+						"calc_skips":     len(payoutExecReport.CalculationSkips),
+					}).Info("Program execution cycle summary (structured)")
+					// --- End Payout Logic ---
+					logrus.Infof("LOCK RELEASED for combined task: %s", programForRun.ProgramID)
 				},
 			)
-			logrus.Infof("Tarea '%s' planificada con frecuencia '%s'.", payoutTaskID, programForPayout.PayoutFrequency)
+			logrus.Infof("Tarea combinada (cálculo y pago) '%s' planificada con frecuencia '%s'.", taskID, programForRun.PayoutFrequency)
 			scheduledCount++
 		} else {
 			logrus.Debugf("Programa '%s' (%s) no está activo o no tiene subprogramas (LP/Holding) habilitados. No se planifican tareas.", program.ProjectName, program.ProgramID)
 		}
 	}
-	logrus.Infof("Planificación de tareas completada. %d conjuntos de tareas (calc/payout) planificados para programas activos.", scheduledCount)
+	logrus.Infof("Planificación de tareas completada. %d tareas combinadas (cálculo/pago) planificadas para programas activos.", scheduledCount)
+
+	// --- Inicio: Lógica de Espera Inteligente ---
+	if appCtx.Scheduler != nil {
+		// Cancelar cualquier temporizador de reactivación anterior
+		appCtx.StandbyMutex.Lock()
+		if appCtx.StandbyWakeupTimer != nil {
+			logrus.Debug("Cancelando temporizador de reactivación anterior antes de evaluar el nuevo estado.")
+			appCtx.StandbyWakeupTimer.Stop()
+			appCtx.StandbyWakeupTimer = nil
+		}
+		appCtx.StandbyMutex.Unlock()
+
+		if scheduledCount == 0 {
+			// No hay tareas, detener el planificador
+			logrus.Warn("No hay tareas activas programadas. Deteniendo el planificador.")
+			appCtx.Scheduler.Stop()
+		} else {
+			// Hay tareas, encontrar la próxima ejecución
+			tasks := appCtx.Scheduler.GetTasks() // Usar GetTasks() que devuelve []scheduler.Task
+			var earliestNextRun time.Time
+			first := true
+			for _, task := range tasks { // Iterar sobre las tareas obtenidas
+				// Asegurarse de que NextRun no sea Zero y sea válida
+				if !task.NextRun.IsZero() {
+					if first || task.NextRun.Before(earliestNextRun) {
+						earliestNextRun = task.NextRun
+						first = false
+					}
+				}
+			}
+
+			// Continuar solo si encontramos una próxima ejecución válida
+			if !first && !earliestNextRun.IsZero() { // 'first' será false si encontramos al menos una tarea válida
+				now := time.Now()
+				durationUntilNext := earliestNextRun.Sub(now)
+				standbyThreshold := 15 * time.Minute
+				wakeUpMargin := 1 * time.Minute // Margen para despertar antes
+
+				logrus.Infof("Próxima tarea programada en: %v (%s)", durationUntilNext, earliestNextRun.Format(time.RFC3339))
+
+				if durationUntilNext > standbyThreshold {
+					// Entrar en modo espera
+					logrus.Warnf("La próxima tarea está a más de %v. Entrando en modo de espera.", standbyThreshold)
+					appCtx.Scheduler.Stop() // Detener cron
+
+					wakeUpDelay := durationUntilNext - wakeUpMargin
+					if wakeUpDelay < 0 {
+						wakeUpDelay = 0 // No puede ser negativo
+					}
+
+					logrus.Infof("Programando reactivación del planificador en %v.", wakeUpDelay)
+
+					appCtx.StandbyMutex.Lock()
+					appCtx.StandbyWakeupTimer = time.AfterFunc(wakeUpDelay, func() {
+						logrus.Warn("Temporizador de reactivación disparado. Iniciando planificador...")
+						appCtx.Scheduler.Start()
+						logrus.Info("Planificador reactivado desde el modo de espera.")
+						// Limpiar el temporizador después de disparar
+						appCtx.StandbyMutex.Lock()
+						appCtx.StandbyWakeupTimer = nil
+						appCtx.StandbyMutex.Unlock()
+					})
+					appCtx.StandbyMutex.Unlock()
+
+				} else {
+					// La próxima tarea está cerca, asegurarse de que el planificador esté activo
+					logrus.Infof("La próxima tarea está dentro de %v. Asegurando que el planificador esté activo.", standbyThreshold)
+					// Start es idempotente en robfig/cron v3, llamarlo asegura que esté corriendo
+					appCtx.Scheduler.Start()
+				}
+			} else {
+				// No se encontró próxima ejecución (raro si scheduledCount > 0)
+				logrus.Warn("Se programaron tareas, pero no se pudo determinar la próxima hora de ejecución. Asegurando que el planificador esté activo.")
+				appCtx.Scheduler.Start()
+			}
+		}
+	} else {
+		logrus.Error("Intento de gestionar el estado del planificador, pero appCtx.Scheduler es nil.")
+	}
+	// --- Fin: Lógica de Espera Inteligente ---
 }
 
 func initialRunPrograms(appCtx *appcontext.AppContext) {
@@ -454,30 +550,36 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 		if isProgramTrulyActive {
 			programCount++
 			logrus.Infof("[INITIAL RUN] Procesando programa activo: %s (%s)", program.ProjectName, program.ProgramID)
-			func(prog models.RewardProgram) { 
+
+			var skippedCalcDetailsInitial []models.CalculationSkippedDetail // Declare here to be accessible by both funcs
+			var initialConsideredCountInitial, eligibleCountInitial int      // Declare counts here
+			
+			func(prog models.RewardProgram) {
 				appCtx.ExecutionLock.Lock()
 				defer appCtx.ExecutionLock.Unlock()
 				logrus.Infof("[INITIAL RUN] LOCK ACQUIRED for calculation: %s", prog.ProgramID)
 				logrus.Infof("[INITIAL RUN] Ejecutando cálculo de recompensas para: %s (%s)", prog.ProjectName, prog.ProgramID)
-				err := appCtx.Calculator.CalculateRewards(prog)
-				if err != nil {
-					logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": err}).Error("[INITIAL RUN] Error durante el cálculo de recompensas")
+				var errCalc error
+				// Correctly capture all 5 return values
+				_, skippedCalcDetailsInitial, initialConsideredCountInitial, eligibleCountInitial, errCalc = appCtx.Calculator.CalculateRewards(prog)
+				if errCalc != nil {
+					logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": errCalc}).Error("[INITIAL RUN] Error durante el cálculo de recompensas")
 				} else {
 					logrus.Infof("[INITIAL RUN] Cálculo de recompensas completado para: %s (%s)", prog.ProjectName, prog.ProgramID)
 				}
 				logrus.Infof("[INITIAL RUN] LOCK RELEASED for calculation: %s", prog.ProgramID)
-			}(program) 
+			}(program)
 
-			func(prog models.RewardProgram) { 
+			func(prog models.RewardProgram) {
 				appCtx.ExecutionLock.Lock()
 				defer appCtx.ExecutionLock.Unlock()
 				logrus.Infof("[INITIAL RUN] LOCK ACQUIRED for payout: %s", prog.ProgramID)
 				if prog.DistributionAccountSecretKey == "" {
 					logrus.Errorf("[INITIAL RUN] Clave secreta para el programa %s (%s) no encontrada. Saltando pago inicial.", prog.ProjectName, prog.ProgramID)
-					return 
+					return
 				}
 				logrus.Infof("[INITIAL RUN] Ejecutando pagos de recompensas para: %s (%s)", prog.ProjectName, prog.ProgramID)
-				appCtx.PayoutExecutor.ClearLastTransactionHashes() 
+				appCtx.PayoutExecutor.ClearLastTransactionHashes()
 				pendingRewards := appCtx.PayoutsCache.GetRewards(prog.ProgramID)
 				unpaidRewardsExist := false
 				for _, r := range pendingRewards {
@@ -489,19 +591,54 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 				if !unpaidRewardsExist {
 					logrus.Infof("[INITIAL RUN] No hay recompensas pendientes de pago para el programa %s.", prog.ProjectName)
 					// Still print summary in case previous runs had issues or for consistency
-					printPayoutSummary(appCtx, prog.ProjectName, prog.ProgramID, "Initial Run")
-					return 
+					// If no unpaid, ExecutePayouts is not called.
+					// Create a minimal report with calculation skips.
+					minimalReportInitial := models.FinalReport{
+						ProgramSummary: models.ProgramExecutionSummary{
+							ProgramID:                   prog.ProgramID,
+							ProgramName:                 prog.ProjectName,
+							RewardAsset:                 prog.RewardAsset,
+							ExecutionStartTime:          time.Now(), // Or a more relevant start time
+							Status:                      "NO_UNPAID_REWARDS_TO_PROCESS",
+							TotalParticipantsConsidered: initialConsideredCountInitial,
+							TotalParticipantsEligible:   eligibleCountInitial,
+						},
+						CalculationSkips: skippedCalcDetailsInitial, // Add calc skips
+					}
+					minimalReportInitial.ProgramSummary.ExecutionEndTime = time.Now()
+					ui.PrintFinalReport(minimalReportInitial, appCtx.Config.Network)
+					return
 				}
-				err := appCtx.PayoutExecutor.ExecutePayouts(prog)
+
+				payoutExecReportInitial, err := appCtx.PayoutExecutor.ExecutePayouts(appCtx.Config, prog)
 				if err != nil {
 					logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": err}).Error("[INITIAL RUN] Error general durante la ejecución de pagos")
 				} else {
 					logrus.Infof("[INITIAL RUN] Proceso de ejecución de pagos completado para: %s (%s)", prog.ProjectName, prog.ProgramID)
-					// Summary is now printed by the dedicated function
 				}
-				printPayoutSummary(appCtx, prog.ProjectName, prog.ProgramID, "Initial Run")
+				// Combine calculation skips with the payout execution report
+				payoutExecReportInitial.CalculationSkips = skippedCalcDetailsInitial
+				// Populate participant counts from calculation phase
+				payoutExecReportInitial.ProgramSummary.TotalParticipantsConsidered = initialConsideredCountInitial
+				payoutExecReportInitial.ProgramSummary.TotalParticipantsEligible = eligibleCountInitial
+				ui.PrintFinalReport(payoutExecReportInitial, appCtx.Config.Network) // Use new summary printer
+				// Log ProgramSummary as structured JSON for monitoring
+				logrus.WithFields(logrus.Fields{
+					"program_id":     payoutExecReportInitial.ProgramSummary.ProgramID,
+					"program_name":   payoutExecReportInitial.ProgramSummary.ProgramName,
+					"status":         payoutExecReportInitial.ProgramSummary.Status,
+					"start_time":     payoutExecReportInitial.ProgramSummary.ExecutionStartTime,
+					"end_time":       payoutExecReportInitial.ProgramSummary.ExecutionEndTime,
+					"total_calc":     payoutExecReportInitial.ProgramSummary.TotalAmountCalculated,
+					"total_dist":     payoutExecReportInitial.ProgramSummary.TotalAmountDistributed,
+					"wallets_paid":   payoutExecReportInitial.ProgramSummary.UniqueWalletsPaid,
+					"attempted_pmt":  payoutExecReportInitial.ProgramSummary.TotalPaymentsAttempted,
+					"successful_pmt": payoutExecReportInitial.ProgramSummary.TotalPaymentsSuccessful,
+					"failed_pmt":     payoutExecReportInitial.ProgramSummary.TotalPaymentsFailed,
+					"calc_skips":     len(payoutExecReportInitial.CalculationSkips),
+				}).Info("[INITIAL RUN] Program execution cycle summary (structured)")
 				logrus.Infof("[INITIAL RUN] LOCK RELEASED for payout: %s", prog.ProgramID)
-			}(program) 
+			}(program)
 		} else {
 			logrus.Debugf("[INITIAL RUN] Programa '%s' (%s) no está activo. Saltando ciclo inicial.", program.ProjectName, program.ProgramID)
 		}
