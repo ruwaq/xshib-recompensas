@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"time" // Added for time.Now()
 
-	// "github.com/munay/xshib-rewards-system/stellar" // No longer needed here, ui.PrintFinalReport handles explorer links
 	"github.com/munay/xshib-rewards-system/models" // Added for models.FinalReport
 	"github.com/munay/xshib-rewards-system/ui"     // Import for PrintFinalReport
+	"github.com/munay/xshib-rewards-system/utils"  // For CalculatePayoutsPerDay and ParsePercentage
+	"github.com/shopspring/decimal"                // For precise arithmetic
 	"github.com/sirupsen/logrus"                   // For logging within command logic
 	"github.com/spf13/cobra"
 )
@@ -59,7 +60,8 @@ var manualCalcCmd = &cobra.Command{
 		// For manual calculation, we don't proceed to payout, so we don't have a PayoutExecutor report.
 		// We should display the skipped details from the calculation directly.
 		// Capture all 5 return values, assign unused counts to blank identifier.
-		_, skippedCalcDetails, _, _, errCalc := appCtx.Calculator.CalculateRewards(*selectedProgram)
+		// For manualCalcCmd, the actual payout amount isn't critical, so pass decimal.Zero
+		_, skippedCalcDetails, _, _, errCalc := appCtx.Calculator.CalculateRewards(*selectedProgram, decimal.Zero)
 		if errCalc != nil {
 			logrus.WithError(errCalc).WithFields(logrus.Fields{
 				"program_id":   selectedProgram.ProgramID,
@@ -159,33 +161,130 @@ var manualPayoutCmd = &cobra.Command{
 
 		// Run calculation first to get current payouts and skipped details
 		logrus.Infof("Ejecutando cálculo previo para el pago manual del programa: %s", selectedProgram.ProgramID)
-		// Capture all 5 return values
-		_, skippedCalcDetailsPayout, initialConsideredPayout, eligiblePayout, errCalcPayout := appCtx.Calculator.CalculateRewards(*selectedProgram)
+
+		// --- Dynamic Payout Amount Calculation for Manual Payout ---
+		var currentCyclePayoutAmountManual decimal.Decimal
+		var calcErrForCycleAmountManual error
+		cfg := appCtx.Config // Use appCtx.Config
+
+		totalDailyRewardDecimalManual, err := decimal.NewFromString(cfg.TotalDailyRewardAmount)
+		if err != nil {
+			logrus.WithError(err).Error("[MANUAL PAYOUT] Error parsing TotalDailyRewardAmount from config for " + selectedProgram.ProgramID)
+			currentCyclePayoutAmountManual = decimal.Zero
+			calcErrForCycleAmountManual = fmt.Errorf("invalid TotalDailyRewardAmount: %w", err)
+		}
+
+		if calcErrForCycleAmountManual == nil {
+			var groupPercentageDecimalManual decimal.Decimal
+			var groupTypeManual string
+
+			if selectedProgram.Type == "liquidity_pool" {
+				groupTypeManual = "LP"
+				groupPercentageDecimalManual, err = utils.ParsePercentage(cfg.GroupAllocations.LPPercentage)
+			} else if selectedProgram.Type == "holding" {
+				groupTypeManual = "Holder"
+				groupPercentageDecimalManual, err = utils.ParsePercentage(cfg.GroupAllocations.HolderPercentage)
+			} else {
+				err = fmt.Errorf("unknown program type: %s", selectedProgram.Type)
+			}
+
+			if err != nil {
+				logrus.WithError(err).WithField("program_id", selectedProgram.ProgramID).Error("[MANUAL PAYOUT] Error parsing group allocation percentage")
+				currentCyclePayoutAmountManual = decimal.Zero
+				calcErrForCycleAmountManual = fmt.Errorf("invalid group allocation for program %s: %w", selectedProgram.ProgramID, err)
+			}
+
+			if calcErrForCycleAmountManual == nil {
+				dailyAmountForGroupManual := totalDailyRewardDecimalManual.Mul(groupPercentageDecimalManual)
+				
+				totalWeightInGroupManual := decimal.Zero
+				for _, progCfg := range cfg.RewardPrograms {
+					if progCfg.IsActive && progCfg.Type == selectedProgram.Type {
+						weight := decimal.NewFromFloat(progCfg.ProgramWeight)
+						if weight.LessThanOrEqual(decimal.Zero) {
+							weight = decimal.NewFromInt(1)
+						}
+						totalWeightInGroupManual = totalWeightInGroupManual.Add(weight)
+					}
+				}
+
+				if totalWeightInGroupManual.IsZero() {
+					logrus.WithField("group", groupTypeManual).Error("[MANUAL PAYOUT] Total weight for group is zero, cannot allocate program share for " + selectedProgram.ProgramID)
+					currentCyclePayoutAmountManual = decimal.Zero
+					calcErrForCycleAmountManual = fmt.Errorf("total weight for group %s is zero", groupTypeManual)
+				} else {
+					programWeightDecimalManual := decimal.NewFromFloat(selectedProgram.ProgramWeight)
+					if programWeightDecimalManual.LessThanOrEqual(decimal.Zero) {
+						programWeightDecimalManual = decimal.NewFromInt(1)
+					}
+					programDailyShareDecimalManual := programWeightDecimalManual.Div(totalWeightInGroupManual).Mul(dailyAmountForGroupManual)
+
+					numPayoutsTodayManual, errFreqManual := utils.CalculatePayoutsPerDay(selectedProgram.PayoutFrequency)
+					if errFreqManual != nil {
+						logrus.WithError(errFreqManual).WithField("program_id", selectedProgram.ProgramID).Error("[MANUAL PAYOUT] Error calculating payouts per day from frequency")
+						currentCyclePayoutAmountManual = decimal.Zero
+						calcErrForCycleAmountManual = fmt.Errorf("invalid frequency for program %s: %w", selectedProgram.ProgramID, errFreqManual)
+					} else if numPayoutsTodayManual == 0 {
+						logrus.WithField("program_id", selectedProgram.ProgramID).Error("[MANUAL PAYOUT] Calculated payouts per day is zero, cannot determine cycle amount.")
+						currentCyclePayoutAmountManual = decimal.Zero
+						calcErrForCycleAmountManual = fmt.Errorf("payouts per day is zero for program %s", selectedProgram.ProgramID)
+					} else {
+						currentCyclePayoutAmountManual = programDailyShareDecimalManual.Div(decimal.NewFromInt(int64(numPayoutsTodayManual)))
+					}
+				}
+			}
+		}
+		// --- End Dynamic Payout Amount Calculation for Manual Payout ---
+
+		var skippedCalcDetailsPayout []models.CalculationSkippedDetail
+		var initialConsideredPayout, eligiblePayout int
+		var errCalcPayout error
+
+		if calcErrForCycleAmountManual != nil {
+			logrus.WithError(calcErrForCycleAmountManual).WithField("program_id", selectedProgram.ProgramID).Error("[MANUAL PAYOUT] Skipping reward calculation due to error in determining cycle payout amount.")
+			skippedCalcDetailsPayout = append(skippedCalcDetailsPayout, models.CalculationSkippedDetail{
+				AccountID: "N/A - System", ProgramID: selectedProgram.ProgramID, Reason: "CYCLE_AMOUNT_CALC_ERROR", Details: calcErrForCycleAmountManual.Error(),
+			})
+			// Create a minimal report to show this specific error
+			minimalReport := models.FinalReport{
+				ProgramSummary: models.ProgramExecutionSummary{
+					ProgramID:          selectedProgram.ProgramID,
+					ProgramName:        selectedProgram.ProjectName,
+					RewardAsset:        selectedProgram.RewardAsset,
+					ExecutionStartTime: time.Now(),
+					Status:             "CYCLE_AMOUNT_CALC_ERROR_PRE_PAYOUT",
+				},
+				CalculationSkips: skippedCalcDetailsPayout,
+			}
+			minimalReport.ProgramSummary.ExecutionEndTime = time.Now()
+			ui.PrintFinalReport(minimalReport, cfg.Network)
+			return
+		}
+
+		_, skippedCalcDetailsPayout, initialConsideredPayout, eligiblePayout, errCalcPayout = appCtx.Calculator.CalculateRewards(*selectedProgram, currentCyclePayoutAmountManual)
+		
 		if errCalcPayout != nil {
 			logrus.WithError(errCalcPayout).Errorf("Error durante el cálculo previo para el pago manual del programa %s. No se procederá con el pago.", selectedProgram.ProgramID)
 			fmt.Printf("\n%s✖ Error en cálculo previo: %v. No se puede proceder con el pago.%s\n", colorRed, errCalcPayout, colorReset)
-			// Optionally display skippedCalcDetailsPayout here if relevant despite error
-			// If calc fails, create a minimal report to show these skips
 			minimalReport := models.FinalReport{
 				ProgramSummary: models.ProgramExecutionSummary{
 					ProgramID:                   selectedProgram.ProgramID,
 					ProgramName:                 selectedProgram.ProjectName,
 					RewardAsset:                 selectedProgram.RewardAsset,
-					ExecutionStartTime:          time.Now(), // Or a more relevant start time
+					ExecutionStartTime:          time.Now(), 
 					Status:                      "CALCULATION_FAILED_PRE_PAYOUT",
-					TotalParticipantsConsidered: initialConsideredPayout, // Use count even if calc failed
-					TotalParticipantsEligible:   eligiblePayout,      // Use count even if calc failed
+					TotalParticipantsConsidered: initialConsideredPayout, 
+					TotalParticipantsEligible:   eligiblePayout,      
 				},
 				CalculationSkips: skippedCalcDetailsPayout,
 			}
 			minimalReport.ProgramSummary.ExecutionEndTime = time.Now()
-			ui.PrintFinalReport(minimalReport, appCtx.Config.Network)
+			ui.PrintFinalReport(minimalReport, cfg.Network)
 			return
 		}
 		logrus.Infof("Cálculo previo para pago manual completado para %s. Omitidos en cálculo: %d", selectedProgram.ProgramID, len(skippedCalcDetailsPayout))
 
-
-		payoutExecReport, executionErr := appCtx.PayoutExecutor.ExecutePayouts(appCtx.Config, *selectedProgram)
+		payoutExecReport, executionErr := appCtx.PayoutExecutor.ExecutePayouts(cfg, *selectedProgram)
 		
 		if executionErr != nil {
 			logrus.WithError(executionErr).WithFields(logrus.Fields{

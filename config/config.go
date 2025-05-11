@@ -1,71 +1,117 @@
-// config.go - Carga y parseo de la configuración del sistema de recompensas Stellar
-// Comentarios en español para claridad según las reglas
 package config
 
 import (
 	"encoding/json"
-	"io/ioutil"
 	"os"
-	// "strings" // No longer needed
+	"path/filepath"
 
 	"github.com/munay/xshib-rewards-system/models"
 	"github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
 )
 
-// Config representa la configuración global del sistema
-// Estructura basada en config.json
-// Puedes agregar campos adicionales si tu JSON lo requiere
+// GroupAllocation defines the percentage allocation for reward groups.
+type GroupAllocation struct {
+	LPPercentage     string `json:"lp_percentage"`     // Percentage for Liquidity Pool programs (e.g., "70")
+	HolderPercentage string `json:"holder_percentage"` // Percentage for Holder programs (e.g., "30")
+}
+
+// Config define la estructura de configuración principal del sistema
+// Se ha añadido TotalDailyRewardAmount y GroupAllocations
 type Config struct {
-	Network        string                 `json:"network"`
-	HorizonURL     string                 `json:"horizon_url"`
-	RewardPrograms []models.RewardProgram `json:"reward_programs"`
+	Network                string                   `json:"network"`
+	HorizonURL             string                   `json:"horizon_url"`
+	TotalDailyRewardAmount string                   `json:"total_daily_reward_amount"` // Total XSHIB (or primary reward token) to distribute daily
+	GroupAllocations       GroupAllocation          `json:"group_allocations"`
+	RewardPrograms         []models.RewardProgram   `json:"reward_programs"`
+	LogFilePath            string                   `json:"log_file_path"` // Consider removing if always ./logs
+	LogLevel               string                   `json:"log_level"`
+	SecretKey              string                   `json:"secret_key"`              // Consider if this is still needed at top level
+	DistributionAccounts   []DistributionAccount    `json:"distribution_accounts"` // If managing multiple distinct dist accounts
+	APIConfig              APIConfig                `json:"api_config"`              // Example for external API keys
+	WebUI                  WebUIConfig              `json:"web_ui"`                  // Example for a web interface
+	NotificationConfig     NotificationConfig       `json:"notification_config"`     // Example for notifications
+	DBConfig               DatabaseConfig           `json:"database_config"`         // Example for database
+	FeatureToggles         map[string]bool          `json:"feature_toggles"`         // For feature flags
+	SchedulerSettings      SchedulerConfig          `json:"scheduler_settings"`      // Example for scheduler settings
+	Version                string                   `json:"version"`                 // Config version
+	LastUpdated            string                   `json:"last_updated"`            // Timestamp of last update
+	AdminContacts          []map[string]string      `json:"admin_contacts"`          // List of admin contacts
+	GlobalExcludedAccounts []string                 `json:"global_excluded_accounts"`// Accounts excluded from all programs
+	AssetDecimalPrecision  map[string]int           `json:"asset_decimal_precision"` // Precision for specific assets
+	MaxRetries             int                      `json:"max_retries"`             // Max retries for operations
+	RetryDelaySeconds      int                      `json:"retry_delay_seconds"`     // Delay between retries
+	TransactionTimeout     int                      `json:"transaction_timeout"`     // Timeout for Stellar transactions
+	DefaultMemo            string                   `json:"default_memo"`            // Default memo for transactions
+	MinBalanceXLM          string                   `json:"min_balance_xlm"`         // Min XLM balance for accounts
+	EnablePreflightChecks  bool                     `json:"enable_preflight_checks"` // Toggle for pre-flight checks
+	// Removed LiquidityPoolDefaults and HoldingDefaults as they are per-program now
 }
 
-// LoadConfig carga la configuración desde config.json usando Viper
-func LoadConfig() (*Config, error) {
-	viper.SetConfigName("config")
-	viper.SetConfigType("json")
-	viper.AddConfigPath(".")
-
-	if err := viper.ReadInConfig(); err != nil {
-		logrus.WithError(err).Error("No se pudo leer config.json")
-		return nil, err
-	}
-
-	var cfg Config
-	if err := viper.Unmarshal(&cfg); err != nil {
-		logrus.WithError(err).Error("No se pudo deserializar la configuración")
-		return nil, err
-	}
-	return &cfg, nil
+// DistributionAccount define la configuración para una cuenta de distribución
+type DistributionAccount struct {
+	PublicKey string `json:"public_key"`
+	SecretKey string `json:"secret_key"` // Loaded from env or secure store
+	Asset     string `json:"asset"`      // Asset this account distributes
 }
 
-// LoadConfigRaw permite cargar la configuración directamente desde el archivo (útil para pruebas)
-func LoadConfigRaw(path string) (*Config, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	bytes, err := ioutil.ReadAll(file)
-	if err != nil {
-		return nil, err
-	}
-	var cfg Config
-	if err := json.Unmarshal(bytes, &cfg); err != nil {
-		return nil, err
-	}
+// APIConfig para claves de API externas
+type APIConfig struct {
+	StellarExpertKey string `json:"stellar_expert_key"`
+}
 
-	// Secret keys are now loaded directly from JSON via the struct tag in models.RewardProgram
+// WebUIConfig para configuración de la interfaz web
+type WebUIConfig struct {
+	Port    int  `json:"port"`
+	Enabled bool `json:"enabled"`
+}
 
-	// Add a check to warn if keys are missing in the loaded config
-	for _, program := range cfg.RewardPrograms {
-		if program.DistributionAccountSecretKey == "" {
-			logrus.Warnf("Secret key for program %s (%s) is MISSING in config.json. Payouts for this program will fail.", program.ProjectName, program.ProgramID)
+// NotificationConfig para configuración de notificaciones
+type NotificationConfig struct {
+	EmailEnabled bool   `json:"email_enabled"`
+	SMTPHost     string `json:"smtp_host"`
+	SMTPPort     int    `json:"smtp_port"`
+	AdminEmail   string `json:"admin_email"`
+}
+
+// DatabaseConfig para configuración de la base de datos
+type DatabaseConfig struct {
+	Type     string `json:"type"` // e.g., "postgres", "sqlite"
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user"`
+	Password string `json:"password"` // From env or secure store
+	DBName   string `json:"dbname"`
+}
+
+// SchedulerConfig para configuración del planificador
+type SchedulerConfig struct {
+	MaxConcurrentJobs int `json:"max_concurrent_jobs"`
+}
+
+// LoadConfig carga la configuración desde un archivo JSON
+// Esta función ahora es LoadConfigRaw para indicar que no procesa variables de entorno aquí.
+func LoadConfigRaw(filePath string) (*Config, error) {
+	configFile, err := os.Open(filepath.Clean(filePath))
+	if err != nil {
+		logrus.WithError(err).WithField("filePath", filePath).Error("Error al abrir archivo de configuración")
+		return nil, err
+	}
+	defer func() {
+		if cerr := configFile.Close(); cerr != nil {
+			logrus.WithError(cerr).Error("Error al cerrar archivo de configuración")
 		}
+	}()
+
+	var config Config
+	decoder := json.NewDecoder(configFile)
+	if err = decoder.Decode(&config); err != nil {
+		logrus.WithError(err).Error("Error al decodificar archivo de configuración JSON")
+		return nil, err
 	}
 
+	// Aquí se podrían aplicar validaciones o valores por defecto si es necesario
+	// Por ejemplo, asegurar que los porcentajes de GroupAllocation sumen 100
+	// o que TotalDailyRewardAmount sea un número válido.
 
-	return &cfg, nil
+	return &config, nil
 }

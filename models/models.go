@@ -57,8 +57,9 @@ type RewardProgram struct {
 	IsActive                     bool                   `json:"is_active"`
 	PayoutFrequency              string                 `json:"payout_frequency"`
 	Memo                         string                 `json:"memo"`
-	TotalRewardAmountPerPayout   string                 `json:"total_reward_amount_per_payout"`
-	RewardPoolAmount             string                 `json:"reward_pool_amount"`
+	// TotalRewardAmountPerPayout   string                 `json:"total_reward_amount_per_payout"` // Removed, will be calculated
+	ProgramWeight                float64                `json:"program_weight"`                   // Weight for allocation within its group (LP/Holder)
+	RewardPoolAmount             string                 `json:"reward_pool_amount"`             // This might represent a cap or be deprecated if TotalDaily is used
 	LastCalculationTime          int64                  `json:"-"` // Timestamp del último cálculo
 	LastPayoutTime               int64                  `json:"-"` // Timestamp del último pago
 	ExcludedAccounts             []string               `json:"excluded_accounts,omitempty"` // Lista de cuentas a excluir de recompensas

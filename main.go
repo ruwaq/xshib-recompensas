@@ -23,7 +23,9 @@ import (
 	"github.com/munay/xshib-rewards-system/rewards"
 	"github.com/munay/xshib-rewards-system/scheduler"
 	"github.com/munay/xshib-rewards-system/stellar"
-	"github.com/munay/xshib-rewards-system/ui" // Import for PrintFinalReport
+	"github.com/munay/xshib-rewards-system/ui"      // Import for PrintFinalReport
+	"github.com/munay/xshib-rewards-system/utils"   // For CalculatePayoutsPerDay and ParsePercentage
+	"github.com/shopspring/decimal"                 // For precise arithmetic
 
 	"github.com/fsnotify/fsnotify" // Added for file watching
 	"github.com/sirupsen/logrus"
@@ -343,8 +345,98 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 						return
 					}
 					logrus.Infof("Ejecutando cálculo de recompensas para: %s (%s) usando cuenta: %s...", latestProgramDetailsCalc.ProjectName, latestProgramDetailsCalc.ProgramID, latestProgramDetailsCalc.DistributionAccountPublicKey[:12])
+					
+					// --- Dynamic Payout Amount Calculation ---
+					var currentCyclePayoutAmountDecimal decimal.Decimal
+					var calcErrForCycleAmount error
+
+					totalDailyRewardDecimal, err := decimal.NewFromString(appCtx.Config.TotalDailyRewardAmount)
+					if err != nil {
+						logrus.WithError(err).Error("Error parsing TotalDailyRewardAmount from config")
+						// Decide how to handle: skip this run, use a default, or make it fatal for all programs?
+						// For now, log and potentially skip this program's calculation if amount is zero.
+						currentCyclePayoutAmountDecimal = decimal.Zero
+						calcErrForCycleAmount = fmt.Errorf("invalid TotalDailyRewardAmount: %w", err)
+					}
+
+					if calcErrForCycleAmount == nil {
+						var groupPercentageDecimal decimal.Decimal
+						var groupType string
+
+						if latestProgramDetailsCalc.Type == "liquidity_pool" {
+							groupType = "LP"
+							groupPercentageDecimal, err = utils.ParsePercentage(appCtx.Config.GroupAllocations.LPPercentage)
+						} else if latestProgramDetailsCalc.Type == "holding" {
+							groupType = "Holder"
+							groupPercentageDecimal, err = utils.ParsePercentage(appCtx.Config.GroupAllocations.HolderPercentage)
+						} else {
+							err = fmt.Errorf("unknown program type: %s", latestProgramDetailsCalc.Type)
+						}
+
+						if err != nil {
+							logrus.WithError(err).WithField("program_id", latestProgramDetailsCalc.ProgramID).Error("Error parsing group allocation percentage")
+							currentCyclePayoutAmountDecimal = decimal.Zero
+							calcErrForCycleAmount = fmt.Errorf("invalid group allocation for program %s: %w", latestProgramDetailsCalc.ProgramID, err)
+						}
+
+						if calcErrForCycleAmount == nil {
+							dailyAmountForGroup := totalDailyRewardDecimal.Mul(groupPercentageDecimal)
+							
+							totalWeightInGroup := decimal.Zero
+							for _, prog := range appCtx.Config.RewardPrograms {
+								if prog.IsActive && prog.Type == latestProgramDetailsCalc.Type {
+									weight := decimal.NewFromFloat(prog.ProgramWeight)
+									if weight.LessThanOrEqual(decimal.Zero) { // Default weight to 1 if 0 or not set
+										weight = decimal.NewFromInt(1)
+									}
+									totalWeightInGroup = totalWeightInGroup.Add(weight)
+								}
+							}
+
+							if totalWeightInGroup.IsZero() {
+								logrus.WithField("group", groupType).Error("Total weight for group is zero, cannot allocate program share.")
+								currentCyclePayoutAmountDecimal = decimal.Zero
+								calcErrForCycleAmount = fmt.Errorf("total weight for group %s is zero", groupType)
+							} else {
+								programWeightDecimal := decimal.NewFromFloat(latestProgramDetailsCalc.ProgramWeight)
+								if programWeightDecimal.LessThanOrEqual(decimal.Zero) {
+									programWeightDecimal = decimal.NewFromInt(1)
+								}
+								programDailyShareDecimal := programWeightDecimal.Div(totalWeightInGroup).Mul(dailyAmountForGroup)
+
+								numPayoutsToday, errFreq := utils.CalculatePayoutsPerDay(latestProgramDetailsCalc.PayoutFrequency)
+								if errFreq != nil {
+									logrus.WithError(errFreq).WithField("program_id", latestProgramDetailsCalc.ProgramID).Error("Error calculating payouts per day from frequency")
+									currentCyclePayoutAmountDecimal = decimal.Zero
+									calcErrForCycleAmount = fmt.Errorf("invalid frequency for program %s: %w", latestProgramDetailsCalc.ProgramID, errFreq)
+								} else if numPayoutsToday == 0 {
+									logrus.WithField("program_id", latestProgramDetailsCalc.ProgramID).Error("Calculated payouts per day is zero, cannot determine cycle amount.")
+									currentCyclePayoutAmountDecimal = decimal.Zero
+									calcErrForCycleAmount = fmt.Errorf("payouts per day is zero for program %s", latestProgramDetailsCalc.ProgramID)
+								} else {
+									currentCyclePayoutAmountDecimal = programDailyShareDecimal.Div(decimal.NewFromInt(int64(numPayoutsToday)))
+								}
+							}
+						}
+					}
+					// --- End Dynamic Payout Amount Calculation ---
+
 					// Capture skippedDetails and counts from CalculateRewards
-					_, skippedCalcDetails, initialConsideredScheduled, eligibleScheduled, errCalc := appCtx.Calculator.CalculateRewards(latestProgramDetailsCalc)
+					var skippedCalcDetails []models.CalculationSkippedDetail
+					var initialConsideredScheduled, eligibleScheduled int
+					var errCalc error
+
+					if calcErrForCycleAmount != nil {
+						// If there was an error calculating cycle amount, we can't proceed with reward calculation
+						logrus.WithError(calcErrForCycleAmount).WithField("program_id", latestProgramDetailsCalc.ProgramID).Error("Skipping reward calculation due to error in determining cycle payout amount.")
+						// Populate a minimal report or skip entirely. For now, we'll have an empty `rewards` list.
+						skippedCalcDetails = append(skippedCalcDetails, models.CalculationSkippedDetail{
+							AccountID: "N/A - System", ProgramID: latestProgramDetailsCalc.ProgramID, Reason: "CYCLE_AMOUNT_CALC_ERROR", Details: calcErrForCycleAmount.Error(),
+						})
+					} else {
+						_, skippedCalcDetails, initialConsideredScheduled, eligibleScheduled, errCalc = appCtx.Calculator.CalculateRewards(latestProgramDetailsCalc, currentCyclePayoutAmountDecimal)
+					}
+					
 					if errCalc != nil {
 						logrus.WithFields(logrus.Fields{"program_id": latestProgramDetailsCalc.ProgramID, "project": latestProgramDetailsCalc.ProjectName, "error": errCalc}).Error("Error durante el cálculo de recompensas")
 						// If calculation fails, we might want to create a minimal report to show skips if any, or just log.
@@ -553,24 +645,109 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 
 			var skippedCalcDetailsInitial []models.CalculationSkippedDetail // Declare here to be accessible by both funcs
 			var initialConsideredCountInitial, eligibleCountInitial int      // Declare counts here
+			var currentCyclePayoutAmountInitial decimal.Decimal             
+			var calcErrForCycleAmountInitial error
 			
-			func(prog models.RewardProgram) {
+			// --- Dynamic Payout Amount Calculation for Initial Run (moved outside anonymous funcs) ---
+			progForInitialRun := program // Use a copy for calculations
+			totalDailyRewardDecimalInitial, err := decimal.NewFromString(appCtx.Config.TotalDailyRewardAmount)
+			if err != nil {
+				logrus.WithError(err).Error("[INITIAL RUN] Error parsing TotalDailyRewardAmount from config for " + progForInitialRun.ProgramID)
+				currentCyclePayoutAmountInitial = decimal.Zero
+				calcErrForCycleAmountInitial = fmt.Errorf("invalid TotalDailyRewardAmount: %w", err)
+			}
+
+			if calcErrForCycleAmountInitial == nil {
+				var groupPercentageDecimalInitial decimal.Decimal
+				var groupTypeInitial string
+
+				if progForInitialRun.Type == "liquidity_pool" {
+					groupTypeInitial = "LP"
+					groupPercentageDecimalInitial, err = utils.ParsePercentage(appCtx.Config.GroupAllocations.LPPercentage)
+				} else if progForInitialRun.Type == "holding" {
+					groupTypeInitial = "Holder"
+					groupPercentageDecimalInitial, err = utils.ParsePercentage(appCtx.Config.GroupAllocations.HolderPercentage)
+				} else {
+					err = fmt.Errorf("unknown program type: %s", progForInitialRun.Type)
+				}
+
+				if err != nil {
+					logrus.WithError(err).WithField("program_id", progForInitialRun.ProgramID).Error("[INITIAL RUN] Error parsing group allocation percentage")
+					currentCyclePayoutAmountInitial = decimal.Zero
+					calcErrForCycleAmountInitial = fmt.Errorf("invalid group allocation for program %s: %w", progForInitialRun.ProgramID, err)
+				}
+
+				if calcErrForCycleAmountInitial == nil {
+					dailyAmountForGroupInitial := totalDailyRewardDecimalInitial.Mul(groupPercentageDecimalInitial)
+					
+					totalWeightInGroupInitial := decimal.Zero
+					for _, progCfg := range appCtx.Config.RewardPrograms {
+						if progCfg.IsActive && progCfg.Type == progForInitialRun.Type {
+							weight := decimal.NewFromFloat(progCfg.ProgramWeight)
+							if weight.LessThanOrEqual(decimal.Zero) {
+								weight = decimal.NewFromInt(1)
+							}
+							totalWeightInGroupInitial = totalWeightInGroupInitial.Add(weight)
+						}
+					}
+
+					if totalWeightInGroupInitial.IsZero() {
+						logrus.WithField("group", groupTypeInitial).Error("[INITIAL RUN] Total weight for group is zero, cannot allocate program share for " + progForInitialRun.ProgramID)
+						currentCyclePayoutAmountInitial = decimal.Zero
+						calcErrForCycleAmountInitial = fmt.Errorf("total weight for group %s is zero", groupTypeInitial)
+					} else {
+						programWeightDecimalInitial := decimal.NewFromFloat(progForInitialRun.ProgramWeight)
+						if programWeightDecimalInitial.LessThanOrEqual(decimal.Zero) {
+							programWeightDecimalInitial = decimal.NewFromInt(1)
+						}
+						programDailyShareDecimalInitial := programWeightDecimalInitial.Div(totalWeightInGroupInitial).Mul(dailyAmountForGroupInitial)
+
+						numPayoutsTodayInitial, errFreqInitial := utils.CalculatePayoutsPerDay(progForInitialRun.PayoutFrequency)
+						if errFreqInitial != nil {
+							logrus.WithError(errFreqInitial).WithField("program_id", progForInitialRun.ProgramID).Error("[INITIAL RUN] Error calculating payouts per day from frequency")
+							currentCyclePayoutAmountInitial = decimal.Zero
+							calcErrForCycleAmountInitial = fmt.Errorf("invalid frequency for program %s: %w", progForInitialRun.ProgramID, errFreqInitial)
+						} else if numPayoutsTodayInitial == 0 {
+							logrus.WithField("program_id", progForInitialRun.ProgramID).Error("[INITIAL RUN] Calculated payouts per day is zero, cannot determine cycle amount.")
+							currentCyclePayoutAmountInitial = decimal.Zero
+							calcErrForCycleAmountInitial = fmt.Errorf("payouts per day is zero for program %s", progForInitialRun.ProgramID)
+						} else {
+							currentCyclePayoutAmountInitial = programDailyShareDecimalInitial.Div(decimal.NewFromInt(int64(numPayoutsTodayInitial)))
+						}
+					}
+				}
+			}
+			// --- End Dynamic Payout Amount Calculation for Initial Run ---
+			
+			// Calculation anonymous function
+			func(prog models.RewardProgram, cycleAmount decimal.Decimal, cycleAmountErr error) {
 				appCtx.ExecutionLock.Lock()
 				defer appCtx.ExecutionLock.Unlock()
 				logrus.Infof("[INITIAL RUN] LOCK ACQUIRED for calculation: %s", prog.ProgramID)
 				logrus.Infof("[INITIAL RUN] Ejecutando cálculo de recompensas para: %s (%s)", prog.ProjectName, prog.ProgramID)
-				var errCalc error
-				// Correctly capture all 5 return values
-				_, skippedCalcDetailsInitial, initialConsideredCountInitial, eligibleCountInitial, errCalc = appCtx.Calculator.CalculateRewards(prog)
-				if errCalc != nil {
-					logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": errCalc}).Error("[INITIAL RUN] Error durante el cálculo de recompensas")
+				var errCalcLoop error // Use a different error variable name to avoid conflict
+
+				if cycleAmountErr != nil {
+					logrus.WithError(cycleAmountErr).WithField("program_id", prog.ProgramID).Error("[INITIAL RUN] Skipping reward calculation due to error in determining cycle payout amount.")
+					// Use append for skippedCalcDetailsInitial as it's a slice
+					skippedCalcDetailsInitial = append(skippedCalcDetailsInitial, models.CalculationSkippedDetail{
+						AccountID: "N/A - System", ProgramID: prog.ProgramID, Reason: "CYCLE_AMOUNT_CALC_ERROR", Details: cycleAmountErr.Error(),
+					})
+				} else {
+					// Assign to outer scope variables
+					_, skippedCalcDetailsInitial, initialConsideredCountInitial, eligibleCountInitial, errCalcLoop = appCtx.Calculator.CalculateRewards(prog, cycleAmount)
+				}
+
+				if errCalcLoop != nil {
+					logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": errCalcLoop}).Error("[INITIAL RUN] Error durante el cálculo de recompensas")
 				} else {
 					logrus.Infof("[INITIAL RUN] Cálculo de recompensas completado para: %s (%s)", prog.ProjectName, prog.ProgramID)
 				}
 				logrus.Infof("[INITIAL RUN] LOCK RELEASED for calculation: %s", prog.ProgramID)
-			}(program)
+			}(program, currentCyclePayoutAmountInitial, calcErrForCycleAmountInitial) // Pass calculated values
 
-			func(prog models.RewardProgram) {
+			// Payout anonymous function
+			func(prog models.RewardProgram) { // This function does not need cycleAmount or cycleAmountErr
 				appCtx.ExecutionLock.Lock()
 				defer appCtx.ExecutionLock.Unlock()
 				logrus.Infof("[INITIAL RUN] LOCK ACQUIRED for payout: %s", prog.ProgramID)

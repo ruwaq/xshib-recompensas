@@ -1,8 +1,12 @@
 {
   "network": "public",
   "horizon_url": "https://horizon.stellar.org/",
+  "total_daily_reward_amount": "1000000",
+  "group_allocations": {
+    "lp_percentage": "70",
+    "holder_percentage": "30"
+  },
   "reward_programs": [
-    
     {
       "program_id": "xshib-xlm-lp-rewards-mainnet",
       "project_name": "XSHIB/XLM LP Rewards Mainnet",
@@ -16,11 +20,10 @@
       "is_active": true,
       "payout_frequency": "@every 4h",
       "memo": "LP XSHIB/XLM",
-      "total_reward_amount_per_payout": "100000",
+      "program_weight": 1.0,
       "excluded_accounts": [],
       "liquidity_program": {
         "enabled": true,
-        "min_lp_balance": "1",
         "pool_assets": [
           { "code": "XSHIB", "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG" },
           { "code": "XLM", "issuer": "" }
@@ -44,11 +47,10 @@
       "is_active": true,
       "payout_frequency": "@every 4h",
       "memo": "Hold XSHIB",
-      "total_reward_amount_per_payout": "100000",
+      "program_weight": 1.0,
       "excluded_accounts": [],
       "holding_program": {
         "enabled": true,
-        "min_balance": 1,
         "duration_days": 0
       }
     },
@@ -69,11 +71,10 @@
       "is_active": true,
       "payout_frequency": "@every 4h",
       "memo": "Hold NUNA",
-      "total_reward_amount_per_payout": "100000",
+      "program_weight": 1.0,
       "excluded_accounts": [],
       "holding_program": {
         "enabled": true,
-        "min_balance": 1,
         "duration_days": 0
       }
     },
@@ -90,11 +91,10 @@
       "is_active": true,
       "payout_frequency": "@every 4h",
       "memo": "LP NUNA/XSHIB",
-      "total_reward_amount_per_payout": "100000",
+      "program_weight": 1.0,
       "excluded_accounts": [],
       "liquidity_program": {
         "enabled": true,
-        "min_lp_balance": "1",
         "pool_assets": [
           { "code": "NUNA", "issuer": "GCX2ENOVSSOOH6G4HIOBMPCBFXHDVDGA546NK3ZFX3NP3QS25BKZBWOW" },
           { "code": "XSHIB", "issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG" }
@@ -114,16 +114,61 @@
       "is_active": true,
       "payout_frequency": "@every 4h",
       "memo": "LP XLM/NUNA",
-      "total_reward_amount_per_payout": "100000",
+      "program_weight": 1.0,
       "excluded_accounts": [],
       "liquidity_program": {
         "enabled": true,
-        "min_lp_balance": "1",
         "pool_assets": [
           { "code": "XLM", "issuer": "" },
           { "code": "NUNA", "issuer": "GCX2ENOVSSOOH6G4HIOBMPCBFXHDVDGA546NK3ZFX3NP3QS25BKZBWOW" }
         ]
       }
     }
-  ]
+  ],
+  "log_file_path": "./logs/",
+  "log_level": "debug",
+  "secret_key": "YOUR_MAIN_SYSTEM_SECRET_KEY_IF_NEEDED_ELSEWHERE",
+  "distribution_accounts": [],
+  "api_config": {
+    "stellar_expert_key": ""
+  },
+  "web_ui": {
+    "port": 8080,
+    "enabled": false
+  },
+  "notification_config": {
+    "email_enabled": false,
+    "smtp_host": "",
+    "smtp_port": 587,
+    "admin_email": ""
+  },
+  "database_config": {
+    "type": "",
+    "host": "",
+    "port": 5432,
+    "user": "",
+    "password": "",
+    "dbname": ""
+  },
+  "feature_toggles": {
+    "new_dashboard": true
+  },
+  "scheduler_settings": {
+    "max_concurrent_jobs": 5
+  },
+  "version": "1.1.0",
+  "last_updated": "2025-10-05T20:20:00Z",
+  "admin_contacts": [
+    {"name": "Admin User", "email": "admin@example.com"}
+  ],
+  "global_excluded_accounts": [],
+  "asset_decimal_precision": {
+    "XSHIB": 7
+  },
+  "max_retries": 3,
+  "retry_delay_seconds": 10,
+  "transaction_timeout": 60,
+  "default_memo": "XSHIB Rewards",
+  "min_balance_xlm": "1",
+  "enable_preflight_checks": true
 }

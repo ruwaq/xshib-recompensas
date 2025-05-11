@@ -45,8 +45,11 @@ func (c *Calculator) UpdateConfig(cfg *config.Config) {
 // - int: Número total de participantes considerados inicialmente (antes de filtros).
 // - int: Número total de participantes elegibles (después de todos los filtros de cálculo).
 // - error: Cualquier error que ocurra durante el proceso.
-func (c *Calculator) CalculateRewards(program models.RewardProgram) ([]*models.CalculatedPayout, []models.CalculationSkippedDetail, int, int, error) {
-	logrus.WithField("program", program.ProgramID).Info("Iniciando cálculo de recompensas")
+func (c *Calculator) CalculateRewards(program models.RewardProgram, currentCyclePayoutAmount decimal.Decimal) ([]*models.CalculatedPayout, []models.CalculationSkippedDetail, int, int, error) {
+	logrus.WithFields(logrus.Fields{
+		"program":        program.ProgramID,
+		"cycle_payout_amt": currentCyclePayoutAmount.String(),
+	}).Info("Iniciando cálculo de recompensas para el ciclo actual")
 
 	// Obtener balances de los participantes
 	balances, err := c.getParticipantBalances(program)
@@ -55,8 +58,8 @@ func (c *Calculator) CalculateRewards(program models.RewardProgram) ([]*models.C
 	}
 	initialParticipantsCount := len(balances)
 
-	// Calcular recompensas basadas en los balances
-	rewards, skippedDetails, eligibleParticipantsCount := c.calculateRewardsFromBalances(program, balances)
+	// Calcular recompensas basadas en los balances, usando el monto del ciclo actual
+	rewards, skippedDetails, eligibleParticipantsCount := c.calculateRewardsFromBalances(program, balances, currentCyclePayoutAmount)
 
 	// Almacenar recompensas calculadas en el cache
 	c.payoutsCache.StoreRewards(program.ProgramID, rewards)
@@ -256,7 +259,7 @@ func isExcluded(accountID string, program models.RewardProgram) bool {
 
 // calculateRewardsFromBalances calcula las recompensas basadas en los balances, excluyendo cuentas especificadas.
 // Devuelve los payouts calculados, una lista de detalles de los participantes saltados, y el conteo de participantes elegibles.
-func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, balances map[string]string) ([]*models.CalculatedPayout, []models.CalculationSkippedDetail, int) {
+func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, balances map[string]string, currentCyclePayoutAmount decimal.Decimal) ([]*models.CalculatedPayout, []models.CalculationSkippedDetail, int) {
 	var totalEligibleBalanceDecimal decimal.Decimal = decimal.Zero // Use decimal for precision from the start
 	eligibleBalances := make(map[string]decimal.Decimal)           // Store eligible balances as decimal
 	skippedDetails := []models.CalculationSkippedDetail{}
@@ -359,32 +362,15 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 		"total_eligible_balance": totalEligibleBalanceDecimal.String(),
 	}).Debug("Filtrado y suma de balances elegibles completado.")
 
-	// 2. Calculate rewards based on eligible balances
-	totalRewardDecimal, err := decimal.NewFromString(program.TotalRewardAmountPerPayout)
-	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"program_id":                     program.ProgramID,
-			"total_reward_amount_per_payout": program.TotalRewardAmountPerPayout,
-			"error":                          err,
-		}).Error("No se pudo convertir total_reward_amount_per_payout a decimal. No se calcularán recompensas.")
-		// Add all initially eligible participants to skippedDetails as calculation cannot proceed
-		for accountID, bal := range eligibleBalances {
-			skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
-				AccountID:       accountID,
-				ProgramID:       program.ProgramID,
-				Reason:          "TOTAL_REWARD_PARSE_ERROR",
-				OriginalBalance: bal.String(),
-				Details:         "Total reward amount for program is invalid: " + err.Error(),
-			})
-		}
-		return nil, skippedDetails, len(eligibleBalances)
-	}
+	// 2. Calculate rewards based on eligible balances using currentCyclePayoutAmount
+	// totalRewardDecimal is now currentCyclePayoutAmount, passed as an argument.
+	// No need to parse program.TotalRewardAmountPerPayout anymore.
 
 	payouts := []*models.CalculatedPayout{}
-	if totalEligibleBalanceDecimal.GreaterThan(decimal.Zero) && totalRewardDecimal.GreaterThan(decimal.Zero) {
+	if totalEligibleBalanceDecimal.GreaterThan(decimal.Zero) && currentCyclePayoutAmount.GreaterThan(decimal.Zero) {
 		for accountID, balanceDecimal := range eligibleBalances {
 			proportion := balanceDecimal.Div(totalEligibleBalanceDecimal)
-			rewardAmountDecimal := proportion.Mul(totalRewardDecimal)
+			rewardAmountDecimal := proportion.Mul(currentCyclePayoutAmount)
 
 			if rewardAmountDecimal.LessThanOrEqual(decimal.Zero) {
 				logrus.WithFields(logrus.Fields{
@@ -417,8 +403,8 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 		logrus.WithFields(logrus.Fields{
 			"program_id":             program.ProgramID,
 			"total_eligible_balance": totalEligibleBalanceDecimal.String(),
-			"total_reward":           totalRewardDecimal.String(),
-		}).Warn("No se generaron pagos porque el balance total elegible o el monto total de recompensa es cero o menor.")
+			"cycle_payout_amount":    currentCyclePayoutAmount.String(),
+		}).Warn("No se generaron pagos porque el balance total elegible o el monto de recompensa del ciclo es cero o menor.")
 		// Add all initially eligible participants to skippedDetails
 		for accountID, bal := range eligibleBalances {
 			skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
@@ -426,7 +412,7 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 				ProgramID:       program.ProgramID,
 				Reason:          "NO_REWARD_OR_NO_ELIGIBLE_BALANCE",
 				OriginalBalance: bal.String(),
-				Details:         fmt.Sprintf("Total Eligible Balance: %s, Total Reward: %s", totalEligibleBalanceDecimal.String(), totalRewardDecimal.String()),
+				Details:         fmt.Sprintf("Total Eligible Balance: %s, Cycle Reward: %s", totalEligibleBalanceDecimal.String(), currentCyclePayoutAmount.String()),
 			})
 		}
 	}
@@ -434,7 +420,7 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 	logrus.WithFields(logrus.Fields{
 		"program_id":             program.ProgramID,
 		"total_eligible_balance": totalEligibleBalanceDecimal.String(),
-		"total_reward":           totalRewardDecimal.String(),
+		"cycle_payout_amount":    currentCyclePayoutAmount.String(),
 		"eligible_accounts":      len(eligibleBalances), // Accounts that passed initial filters
 		"payouts_generated":      len(payouts),
 		"skipped_in_calc":        len(skippedDetails),
