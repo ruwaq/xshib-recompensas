@@ -247,3 +247,157 @@ func truncateString(s string, maxLen int) string {
 	}
 	return s[:maxLen-3] + "..."
 }
+
+// PrintConsolidatedSummary displays a summary of all program runs and burn operations.
+func PrintConsolidatedSummary(appCtxInterface interface{}) {
+	type appContextGetter interface {
+		GetProgramRunSummaries() []models.ProgramExecutionSummary
+		GetUnclaimedBurnSummaries() []models.BurnOperationSummary
+		GetDailyBurnSummaries() []models.BurnOperationSummary
+		GetNetwork() string // Assuming AppContext can provide network string
+	}
+
+	appCtx, ok := appCtxInterface.(appContextGetter)
+	if !ok {
+		fmt.Printf("%sError: No se pudo obtener el contexto de la aplicación para el resumen consolidado.%s\n", ColorRed, ColorReset)
+		return
+	}
+
+	programRuns := appCtx.GetProgramRunSummaries()
+	unclaimedBurns := appCtx.GetUnclaimedBurnSummaries()
+	dailyBurns := appCtx.GetDailyBurnSummaries()
+	networkName := appCtx.GetNetwork() // Renamed to avoid conflict if 'network' is used as a loop var
+
+	fmt.Printf("\n%s%s--- RESUMEN CONSOLIDADO DE OPERACIONES ---%s\n", ColorBold, ColorBlue, ColorReset)
+	totalProgramsExecuted := len(programRuns)
+	totalUnclaimedBurns := len(unclaimedBurns)
+	totalDailyBurns := len(dailyBurns)
+
+	if totalProgramsExecuted == 0 && totalUnclaimedBurns == 0 && totalDailyBurns == 0 {
+		fmt.Printf("%sNo hay operaciones para resumir en este período.%s\n", ColorYellow, ColorReset)
+		fmt.Printf("%s%s----------------------------------------%s\n\n", ColorBold, ColorBlue, ColorReset)
+		return
+	}
+
+	fmt.Printf("%sTotal de Ciclos de Programa Ejecutados:%s %d\n", ColorBold, ColorReset, totalProgramsExecuted)
+	fmt.Printf("%sTotal de Quemas de Tokens No Reclamados:%s %d\n", ColorBold, ColorReset, totalUnclaimedBurns)
+	fmt.Printf("%sTotal de Quemas Diarias de Tokens:%s %d\n", ColorBold, ColorReset, totalDailyBurns)
+
+	if totalProgramsExecuted > 0 {
+		fmt.Printf("\n%s%sResumen de Ejecuciones de Programas:%s\n", ColorBold, ColorCyan, ColorReset)
+		table := tablewriter.NewWriter(os.Stdout)
+		table.SetHeader([]string{"ID Programa", "Nombre", "Estado", "Distribuido", "Quemado (No Reclamado)", "Billeteras Pagadas"})
+		table.SetColumnAlignment([]int{tablewriter.ALIGN_LEFT, tablewriter.ALIGN_LEFT, tablewriter.ALIGN_LEFT, tablewriter.ALIGN_RIGHT, tablewriter.ALIGN_RIGHT, tablewriter.ALIGN_RIGHT})
+		totalDistributedAll := decimal.Zero
+		totalBurnedAll := decimal.Zero
+
+		for _, ps := range programRuns {
+			dist, _ := decimal.NewFromString(ps.TotalAmountDistributed)
+			totalDistributedAll = totalDistributedAll.Add(dist)
+			
+			burnedAmountStr := ps.UnclaimedTokensBurned
+			if burnedAmountStr == "" {
+				burnedAmountStr = "0"
+			}
+			burn, _ := decimal.NewFromString(burnedAmountStr)
+			totalBurnedAll = totalBurnedAll.Add(burn)
+
+			table.Append([]string{
+				ps.ProgramID,
+				truncateString(ps.ProgramName, 30),
+				formatProgramStatus(ps.Status),
+				fmt.Sprintf("%s %s", ps.TotalAmountDistributed, ps.RewardAsset.Code),
+				fmt.Sprintf("%s %s", burnedAmountStr, ps.RewardAsset.Code), // Assuming burn asset is same as reward asset
+				fmt.Sprintf("%d", ps.UniqueWalletsPaid),
+			})
+		}
+		table.SetFooter([]string{"TOTALES", "", "", totalDistributedAll.StringFixed(7) + " XSHIB*", totalBurnedAll.StringFixed(7) + " XSHIB*", ""})
+		table.SetFooterAlignment(tablewriter.ALIGN_RIGHT)
+		table.Render()
+		fmt.Printf("%s* Suma de XSHIB, asumiendo que todos los programas usan XSHIB como activo de recompensa/quema.%s\n", ColorFaint, ColorReset)
+	}
+
+	if totalUnclaimedBurns > 0 {
+		fmt.Printf("\n%s%sResumen de Quemas de Tokens No Reclamados:%s\n", ColorBold, ColorCyan, ColorReset)
+		table := tablewriter.NewWriter(os.Stdout)
+		table.SetHeader([]string{"Asset", "Monto Quemado", "Estado", "Tx ID / Enlace", "Timestamp"})
+		totalUnclaimedBurnedAmount := decimal.Zero
+		var firstAsset models.Asset
+
+		for _, bs := range unclaimedBurns {
+			if bs.Status == "SUCCESSFUL" {
+				amt, _ := decimal.NewFromString(bs.AmountBurned)
+				totalUnclaimedBurnedAmount = totalUnclaimedBurnedAmount.Add(amt)
+				if firstAsset.Code == "" { // Store the first asset for summary footer
+					firstAsset = bs.Asset
+				}
+			}
+			txInfo := truncateString(bs.TransactionID, 12)
+			if bs.TransactionID != "" {
+				txInfo = fmt.Sprintf("%s (%s)", truncateString(bs.TransactionID, 12), stellar.GetStellarExplorerLink(bs.TransactionID, networkName))
+			}
+			table.Append([]string{
+				bs.Asset.Code,
+				bs.AmountBurned,
+				formatBurnStatus(bs.Status),
+				txInfo,
+				bs.Timestamp.Format(time.RFC822),
+			})
+		}
+		if !totalUnclaimedBurnedAmount.IsZero() && firstAsset.Code != ""{
+			table.SetFooter([]string{"TOTAL QUEMADO (Exitoso)", totalUnclaimedBurnedAmount.StringFixed(7) + " " + firstAsset.Code, "", "", ""})
+		}
+		table.Render()
+	}
+	
+	if totalDailyBurns > 0 {
+		fmt.Printf("\n%s%sResumen de Quemas Diarias de Tokens:%s\n", ColorBold, ColorCyan, ColorReset)
+		table := tablewriter.NewWriter(os.Stdout)
+		table.SetHeader([]string{"Asset", "Monto Quemado", "Estado", "Tx ID / Enlace", "Timestamp"})
+		totalDailyBurnedAmount := decimal.Zero
+		var firstAssetDaily models.Asset
+
+		for _, bs := range dailyBurns {
+			if bs.Status == "SUCCESSFUL" {
+				amt, _ := decimal.NewFromString(bs.AmountBurned)
+				totalDailyBurnedAmount = totalDailyBurnedAmount.Add(amt)
+				if firstAssetDaily.Code == "" {
+					firstAssetDaily = bs.Asset
+				}
+			}
+			txInfo := truncateString(bs.TransactionID, 12)
+			if bs.TransactionID != "" {
+				txInfo = fmt.Sprintf("%s (%s)", truncateString(bs.TransactionID, 12), stellar.GetStellarExplorerLink(bs.TransactionID, networkName))
+			}
+			table.Append([]string{
+				bs.Asset.Code,
+				bs.AmountBurned,
+				formatBurnStatus(bs.Status),
+				txInfo,
+				bs.Timestamp.Format(time.RFC822),
+			})
+		}
+		if !totalDailyBurnedAmount.IsZero() && firstAssetDaily.Code != "" {
+			table.SetFooter([]string{"TOTAL QUEMADO (Exitoso)", totalDailyBurnedAmount.StringFixed(7) + " " + firstAssetDaily.Code, "", "", ""})
+		}
+		table.Render()
+	}
+
+	fmt.Printf("%s%s----------------------------------------%s\n\n", ColorBold, ColorBlue, ColorReset)
+}
+
+func formatBurnStatus(status string) string {
+	switch status {
+	case "SUCCESSFUL":
+		return fmt.Sprintf("%s%s%s", ColorGreen, status, ColorReset)
+	case "FAILED_TRANSACTION", "FAILED_CALCULATION_PARSE", "FAILED_DISTRIBUTED_PARSE", "FAILED_INVALID_AMOUNT_CONFIG":
+		return fmt.Sprintf("%s%s%s", ColorRed, status, ColorReset)
+	case "SKIPPED_ASSET_MISMATCH", "NO_TOKENS_TO_BURN", "SKIPPED_DISABLED", "SKIPPED_ZERO_AMOUNT":
+		return fmt.Sprintf("%s%s%s", ColorYellow, status, ColorReset)
+	default:
+		if status == "" {
+			return fmt.Sprintf("%s%s%s", ColorFaint, "N/A", ColorReset)
+		}
+		return status
+	}
+}

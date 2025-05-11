@@ -41,6 +41,22 @@ type ProgramExecutionSummary struct {
 	TotalPaymentsSuccessful int     `json:"total_payments_successful"`
 	TotalPaymentsFailed   int       `json:"total_payments_failed"`     // Includes pre-submission and in-batch failures by executor
 	DetailsLink           string    `json:"details_link,omitempty"`    // Optional link for more program details
+	UnclaimedTokensBurned string    `json:"unclaimed_tokens_burned,omitempty"`
+	BurnTransactionID     string    `json:"burn_transaction_id,omitempty"`
+	BurnStatus            string    `json:"burn_status,omitempty"` // e.g., "SUCCESSFUL", "FAILED_TRANSACTION", "NO_TOKENS_TO_BURN"
+	BurnFailureReason     string    `json:"burn_failure_reason,omitempty"`
+}
+
+// BurnOperationSummary holds information about a token burn operation.
+type BurnOperationSummary struct {
+	TransactionID string    `json:"transaction_id,omitempty"`
+	ExplorerLink  string    `json:"explorer_link,omitempty"`
+	AmountBurned  string    `json:"amount_burned"`
+	Asset         Asset     `json:"asset"` // Asset that was burned
+	Status        string    `json:"status"`  // e.g., "SUCCESSFUL", "FAILED_TRANSACTION", "SKIPPED_ASSET_MISMATCH", "NO_TOKENS_TO_BURN"
+	FailureReason string    `json:"failure_reason,omitempty"`
+	Timestamp     time.Time `json:"timestamp"`
+	Memo          string    `json:"memo,omitempty"`
 }
 
 // CalculationSkippedDetail holds information about an account skipped during reward calculation.

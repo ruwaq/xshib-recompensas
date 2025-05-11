@@ -29,7 +29,7 @@ func persistentRunE(cmd *cobra.Command, args []string) error {
 	
 	// Log that the system is in persistent run mode.
 	// The specific command name can be obtained from cmd.Use
-	logrus.Infof("Sistema iniciado en modo '%s'. El planificador está activo. Presiona Ctrl+C para salir.", cmd.Use)
+	logrus.Infof("Sistema iniciado en modo '%s'. El sistema está operativo. Presiona Ctrl+C para salir.", cmd.Use) // Changed message
 	if cmd.Use == "rewards-cli" { // If it's the root command
 		fmt.Printf("\n%s[%s Sistema en ejecución (modo por defecto). Presiona Ctrl+C para detener. %s]%s\n", colorBold, colorGreen, colorReset, colorBold)
 	} else { // If it's the 'run' command

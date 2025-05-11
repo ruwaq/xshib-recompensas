@@ -44,7 +44,33 @@ type Config struct {
 	DefaultMemo            string                   `json:"default_memo"`            // Default memo for transactions
 	MinBalanceXLM          string                   `json:"min_balance_xlm"`         // Min XLM balance for accounts
 	EnablePreflightChecks  bool                     `json:"enable_preflight_checks"` // Toggle for pre-flight checks
+	BurnConfig             BurnConfig               `json:"burn_config"`             // Configuration for token burning
 	// Removed LiquidityPoolDefaults and HoldingDefaults as they are per-program now
+}
+
+// BurnUnclaimedTokensConfig defines settings for burning unclaimed tokens.
+type BurnUnclaimedTokensConfig struct {
+	Enabled     bool   `json:"enabled"`
+	AssetCode   string `json:"asset_code"`
+	AssetIssuer string `json:"asset_issuer"`
+}
+
+// DailyBurnConfig defines settings for a recurring daily token burn.
+type DailyBurnConfig struct {
+	Enabled                        bool   `json:"enabled"`
+	AssetCode                      string `json:"asset_code"`
+	AssetIssuer                    string `json:"asset_issuer"`
+	AmountPerDay                   string `json:"amount_per_day"`
+	DistributionAccountPublicKey string `json:"distribution_account_public_key"`
+	DistributionAccountSecretKey string `json:"distribution_account_secret_key"` // Consider loading from env
+	Memo                           string `json:"memo"`
+}
+
+// BurnConfig holds all configurations related to token burning.
+type BurnConfig struct {
+	BurnWalletAddress    string                    `json:"burn_wallet_address"`
+	BurnUnclaimedTokens BurnUnclaimedTokensConfig `json:"burn_unclaimed_tokens"`
+	DailyBurn           DailyBurnConfig           `json:"daily_burn"`
 }
 
 // DistributionAccount define la configuración para una cuenta de distribución

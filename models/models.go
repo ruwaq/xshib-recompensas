@@ -5,6 +5,8 @@ package models
 import (
 	"errors"
 
+	"github.com/shopspring/decimal"
+	"github.com/stellar/go/protocols/horizon" // Cambiado de clients/horizonclient
 	"github.com/stellar/go/txnbuild"
 )
 
@@ -182,6 +184,15 @@ type EmbeddedHorizonLiquidityPoolsRecords struct {
 }
 
 // --- End Horizon API Liquidity Pool Structures ---
+
+// AccountBalancesInfo contiene información de balance relevante para un participante.
+// TargetBalanceDecimal es el balance del activo/LP que califica para el programa, ya convertido a decimal.Decimal.
+// AllHorizonBalances es la lista completa de balances de la cuenta según Horizon (usando horizon.Balance),
+// usada para verificaciones como la de trustlines para el activo de recompensa.
+type AccountBalancesInfo struct {
+	TargetBalanceDecimal decimal.Decimal
+	AllHorizonBalances   []horizon.Balance // Cambiado a horizon.Balance
+}
 
 // CalculatedPayout representa un pago calculado pendiente para un participante
 // Usamos string para Amount por precisión

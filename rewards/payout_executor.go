@@ -53,7 +53,7 @@ func NewPayoutExecutor(horizonClientGetter func() *horizonclient.Client, payouts
 
 // ExecutePayouts ejecuta los pagos de recompensas para un programa específico
 // y devuelve un informe final de la ejecución.
-func (p *PayoutExecutor) ExecutePayouts(cfg *config.Config, program models.RewardProgram) (models.FinalReport, error) {
+func (p *PayoutExecutor) ExecutePayouts(appCtxInterface interface{}, cfg *config.Config, program models.RewardProgram) (models.FinalReport, error) {
 	startTime := time.Now()
 	p.cfg = cfg // Store cfg for later use in helper methods if needed
 
@@ -471,6 +471,24 @@ func (p *PayoutExecutor) ExecutePayouts(cfg *config.Config, program models.Rewar
 	finalReport.TransactionBatches = p.processedBatches
 	finalReport.PreSubmissionFailures = p.preSubmissionFailures
 	finalReport.PostSubmissionFailures = p.postSubmissionFailures
+
+	// --- Burn Unclaimed Tokens ---
+	if cfg.BurnConfig.BurnUnclaimedTokens.Enabled {
+		// Pass appCtxInterface to executeUnclaimedTokenBurn
+		burnReport, err := p.executeUnclaimedTokenBurn(appCtxInterface, cfg, program, &finalReport.ProgramSummary)
+		if err != nil {
+			logrus.WithError(err).WithField("program_id", program.ProgramID).Error("Error executing unclaimed token burn")
+			// Optionally, update finalReport status or add a note about burn failure
+		}
+		if burnReport != nil {
+			finalReport.ProgramSummary.UnclaimedTokensBurned = burnReport.AmountBurned
+			finalReport.ProgramSummary.BurnTransactionID = burnReport.TransactionID
+			finalReport.ProgramSummary.BurnStatus = burnReport.Status
+			finalReport.ProgramSummary.BurnFailureReason = burnReport.FailureReason
+		}
+	}
+	// --- End Burn Unclaimed Tokens ---
+
 	// --- End Final Report Assembly ---
 
 	logrus.WithFields(logrus.Fields{
@@ -611,3 +629,259 @@ func (p *PayoutExecutor) ClearLastTransactionHashes() {
 // This is just to ensure the compiler is happy if strings.Join was the only usage.
 // In Go, direct imports are preferred over indirect ones being relied upon.
 // var _ = strings.Join // This is no longer needed as strings is directly imported
+
+// PerformDailyBurn executes the configured daily token burn and returns a summary.
+func (p *PayoutExecutor) PerformDailyBurn(cfg *config.Config) (*models.BurnOperationSummary, error) {
+	dailyBurnCfg := cfg.BurnConfig.DailyBurn
+	burnSummary := &models.BurnOperationSummary{
+		Asset:     models.Asset{Code: dailyBurnCfg.AssetCode, Issuer: dailyBurnCfg.AssetIssuer},
+		Timestamp: time.Now(),
+		Memo:      dailyBurnCfg.Memo,
+	}
+	if burnSummary.Memo == "" {
+		burnSummary.Memo = "Daily Token Burn"
+	}
+	if len(burnSummary.Memo) > 28 {
+		burnSummary.Memo = burnSummary.Memo[:28]
+	}
+
+
+	if !dailyBurnCfg.Enabled {
+		logrus.Warn("DAILY BURN: Skipped - Daily burn is not enabled in configuration.")
+		burnSummary.Status = "SKIPPED_DISABLED"
+		burnSummary.AmountBurned = "0"
+		return burnSummary, nil
+	}
+	logrus.Info("DAILY BURN: Processing daily burn as it is enabled.")
+
+	amountToBurn, err := decimal.NewFromString(dailyBurnCfg.AmountPerDay)
+	if err != nil {
+		logrus.WithError(err).WithField("amount_per_day", dailyBurnCfg.AmountPerDay).Error("DAILY BURN: Failed - Invalid amount_per_day for daily burn.")
+		burnSummary.Status = "FAILED_INVALID_AMOUNT_CONFIG"
+		burnSummary.FailureReason = "Invalid amount_per_day: " + err.Error()
+		burnSummary.AmountBurned = "0"
+		return burnSummary, fmt.Errorf("invalid amount_per_day for daily burn: %w", err)
+	}
+	burnSummary.AmountBurned = amountToBurn.StringFixed(7) // Store attempted amount
+
+	if amountToBurn.LessThanOrEqual(decimal.Zero) {
+		logrus.Warnf("DAILY BURN: Skipped - Configured amount_per_day (%s) is zero or negative.", dailyBurnCfg.AmountPerDay)
+		burnSummary.Status = "SKIPPED_ZERO_AMOUNT"
+		// AmountBurned is already set
+		return burnSummary, nil
+	}
+	logrus.Infof("DAILY BURN: Amount to burn: %s %s", amountToBurn.StringFixed(7), dailyBurnCfg.AssetCode)
+
+	var burnAsset txnbuild.Asset // Use the interface type
+	if dailyBurnCfg.AssetCode == "XLM" && dailyBurnCfg.AssetIssuer == "" { // Native XLM
+		burnAsset = txnbuild.NativeAsset{}
+	} else {
+		burnAsset = txnbuild.CreditAsset{Code: dailyBurnCfg.AssetCode, Issuer: dailyBurnCfg.AssetIssuer}
+	}
+
+
+	logrus.WithFields(logrus.Fields{
+		"amount":        amountToBurn.StringFixed(7),
+		"asset":         dailyBurnCfg.AssetCode,
+		"issuer":        dailyBurnCfg.AssetIssuer,
+		"burn_wallet":   cfg.BurnConfig.BurnWalletAddress,
+		"source_wallet": dailyBurnCfg.DistributionAccountPublicKey,
+	}).Info("Attempting daily token burn.")
+
+	burnOp := txnbuild.Payment{
+		Destination: cfg.BurnConfig.BurnWalletAddress,
+		Asset:       burnAsset,
+		Amount:      amountToBurn.StringFixed(7),
+	}
+
+	// Ensure horizonClient is available. The PayoutExecutor already has a horizonClient getter.
+	// The SendTransaction function will use p.horizonClient()
+	err = stellar.SendTransaction(
+		p.horizonClient(), // Use the existing horizon client getter
+		dailyBurnCfg.DistributionAccountSecretKey,
+		[]txnbuild.Operation{&burnOp},
+		burnSummary.Memo, // Use memo from summary (which was already prepared)
+	)
+
+	txHash := stellar.GetLastTransactionHash()
+	explorerLink := stellar.GetStellarExplorerLink(txHash, cfg.Network)
+	burnSummary.TransactionID = txHash
+	burnSummary.ExplorerLink = explorerLink
+
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"amount":   amountToBurn.StringFixed(7),
+			"asset":    dailyBurnCfg.AssetCode,
+			"tx_hash":  txHash,
+			"explorer": explorerLink,
+		}).Error("Failed to send daily burn transaction.")
+		burnSummary.Status = "FAILED_TRANSACTION"
+		var herr *horizonclient.Error
+		if errors.As(err, &herr) {
+			burnSummary.FailureReason = fmt.Sprintf("Horizon Error: %s (Status: %d, Detail: %s)", herr.Problem.Title, herr.Problem.Status, herr.Problem.Detail)
+		} else {
+			burnSummary.FailureReason = err.Error()
+		}
+		burnSummary.AmountBurned = "0.0000000" // Actual burned is 0 on failure
+		return burnSummary, fmt.Errorf("failed to send daily burn transaction: %w", err)
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"amount":   amountToBurn.StringFixed(7),
+		"asset":    dailyBurnCfg.AssetCode,
+		"tx_hash":  txHash,
+		"explorer": explorerLink,
+	}).Info("Successfully performed daily token burn.")
+	burnSummary.Status = "SUCCESSFUL"
+	// AmountBurned is already set to the attempted (and successful) amount.
+	return burnSummary, nil
+}
+
+// executeUnclaimedTokenBurn handles the logic for burning unclaimed tokens for a program.
+// It now takes appCtx to add the burn summary.
+func (p *PayoutExecutor) executeUnclaimedTokenBurn(appCtxInterface interface{}, cfg *config.Config, program models.RewardProgram, summary *models.ProgramExecutionSummary) (*models.BurnOperationSummary, error) {
+	burnConfig := cfg.BurnConfig.BurnUnclaimedTokens
+	burnSummary := &models.BurnOperationSummary{ // Initialize burnSummary to ensure it's not nil
+		Asset:     models.Asset{Code: burnConfig.AssetCode, Issuer: burnConfig.AssetIssuer},
+		Timestamp: time.Now(),
+	}
+
+	if !burnConfig.Enabled {
+		logrus.Warnf("UNCLAIMED BURN (Program: %s): Skipped - Feature is not enabled in configuration.", program.ProgramID)
+		// Return nil, nil as per original logic for disabled feature, so it doesn't affect ProgramSummary fields
+		return nil, nil 
+	}
+	logrus.Infof("UNCLAIMED BURN (Program: %s): Processing as feature is enabled.", program.ProgramID)
+
+	// Ensure appCtx is of the expected type to call AddUnclaimedBurnSummary
+	type appContextInterface interface {
+		AddUnclaimedBurnSummary(summary models.BurnOperationSummary)
+	}
+	appCtx, ok := appCtxInterface.(appContextInterface)
+	if !ok {
+		logrus.Error("executeUnclaimedTokenBurn: appCtxInterface does not implement AddUnclaimedBurnSummary")
+		// Decide how to handle this: maybe return an error or just log
+		// For now, we'll proceed without adding to summary if interface is wrong, but this indicates a setup issue.
+	}
+
+	if burnConfig.AssetCode != program.RewardAsset.Code || burnConfig.AssetIssuer != program.RewardAsset.Issuer {
+		logrus.WithFields(logrus.Fields{
+			"program_id":        program.ProgramID,
+			"program_asset":     program.RewardAsset.Code + ":" + program.RewardAsset.Issuer,
+			"burn_config_asset": burnConfig.AssetCode + ":" + burnConfig.AssetIssuer,
+		}).Warnf("UNCLAIMED BURN (Program: %s): Skipped - Asset mismatch between program reward asset and burn configuration asset.", program.ProgramID)
+		burnSummary.Status = "SKIPPED_ASSET_MISMATCH"
+		if appCtx != nil {
+			appCtx.AddUnclaimedBurnSummary(*burnSummary)
+		}
+		return burnSummary, nil
+	}
+
+	totalCalculated, err := decimal.NewFromString(summary.TotalAmountCalculated)
+	if err != nil {
+		logrus.WithError(err).WithField("program_id", program.ProgramID).Errorf("UNCLAIMED BURN (Program: %s): Failed - Could not parse TotalAmountCalculated for burn.", program.ProgramID)
+		burnSummary.Status = "FAILED_CALCULATION_PARSE"
+		burnSummary.FailureReason = "Error parsing TotalAmountCalculated: " + err.Error()
+		if appCtx != nil {
+			appCtx.AddUnclaimedBurnSummary(*burnSummary)
+		}
+		return burnSummary, err
+	}
+	totalDistributed, err := decimal.NewFromString(summary.TotalAmountDistributed)
+	if err != nil {
+		logrus.WithError(err).WithField("program_id", program.ProgramID).Errorf("UNCLAIMED BURN (Program: %s): Failed - Could not parse TotalAmountDistributed for burn.", program.ProgramID)
+		burnSummary.Status = "FAILED_DISTRIBUTED_PARSE"
+		burnSummary.FailureReason = "Error parsing TotalAmountDistributed: " + err.Error()
+		if appCtx != nil {
+			appCtx.AddUnclaimedBurnSummary(*burnSummary)
+		}
+		return burnSummary, err
+	}
+
+	unclaimedAmount := totalCalculated.Sub(totalDistributed)
+	burnSummary.AmountBurned = unclaimedAmount.StringFixed(7) // Set attempted/actual burn amount
+
+	if unclaimedAmount.LessThanOrEqual(decimal.Zero) {
+		logrus.WithFields(logrus.Fields{
+			"program_id":       program.ProgramID,
+			"unclaimed_amount": unclaimedAmount.String(),
+		}).Warnf("UNCLAIMED BURN (Program: %s): Skipped - No unclaimed tokens to burn or unclaimed amount is zero/negative.", program.ProgramID)
+		burnSummary.Status = "NO_TOKENS_TO_BURN"
+		// AmountBurned is already set (unclaimedAmount.StringFixed(7))
+		if appCtx != nil {
+			appCtx.AddUnclaimedBurnSummary(*burnSummary)
+		}
+		return burnSummary, nil
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"program_id":       program.ProgramID,
+		"unclaimed_amount": unclaimedAmount.StringFixed(7),
+		"burn_wallet":      cfg.BurnConfig.BurnWalletAddress,
+		"asset_to_burn":    burnConfig.AssetCode,
+	}).Infof("UNCLAIMED BURN (Program: %s): Attempting to burn unclaimed tokens.", program.ProgramID)
+
+	burnOp := txnbuild.Payment{
+		Destination: cfg.BurnConfig.BurnWalletAddress,
+		Asset:       program.RewardAsset.ToAsset(), // Use program's reward asset which matches burnConfig asset
+		Amount:      unclaimedAmount.StringFixed(7),
+	}
+
+	burnMemo := "Burn Unclaimed: " + program.ProgramID
+	if len(burnMemo) > 28 { // Stellar memo length limit
+		burnMemo = burnMemo[:28]
+	}
+	burnSummary.Memo = burnMemo
+
+	err = stellar.SendTransaction(
+		p.horizonClient(),
+		program.DistributionAccountSecretKey, // Use the program's distribution account for the burn
+		[]txnbuild.Operation{&burnOp},
+		burnMemo,
+	)
+
+	burnTxHash := stellar.GetLastTransactionHash() // Get hash regardless of error, might be available on timeout
+	explorerLink := stellar.GetStellarExplorerLink(burnTxHash, cfg.Network)
+
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"program_id": program.ProgramID,
+			"amount":     unclaimedAmount.StringFixed(7),
+			"tx_hash":    burnTxHash,
+		}).Error("Failed to send burn transaction for unclaimed tokens.")
+		
+		var herr *horizonclient.Error
+		failureReason := err.Error()
+		if errors.As(err, &herr) {
+			failureReason = fmt.Sprintf("Horizon Error: %s (Status: %d, Detail: %s)", herr.Problem.Title, herr.Problem.Status, herr.Problem.Detail)
+		}
+
+		burnSummary.TransactionID = burnTxHash
+		burnSummary.ExplorerLink = explorerLink
+		burnSummary.AmountBurned = "0.0000000" // On failure, actual burned is 0
+		burnSummary.Status = "FAILED_TRANSACTION"
+		burnSummary.FailureReason = failureReason
+		// Timestamp already set
+		if appCtx != nil {
+			appCtx.AddUnclaimedBurnSummary(*burnSummary)
+		}
+		return burnSummary, err
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"program_id": program.ProgramID,
+		"amount":     unclaimedAmount.StringFixed(7),
+		"tx_hash":    burnTxHash,
+		"explorer":   explorerLink,
+	}).Info("Successfully burned unclaimed tokens.")
+
+	burnSummary.TransactionID = burnTxHash
+	burnSummary.ExplorerLink = explorerLink
+	burnSummary.AmountBurned = unclaimedAmount.StringFixed(7) // Successfully burned amount
+	burnSummary.Status = "SUCCESSFUL"
+	// Timestamp already set
+	if appCtx != nil {
+		appCtx.AddUnclaimedBurnSummary(*burnSummary)
+	}
+	return burnSummary, nil
+}

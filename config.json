@@ -1,7 +1,7 @@
 {
   "network": "public",
   "horizon_url": "https://horizon.stellar.org/",
-  "total_daily_reward_amount": "1000000",
+  "total_daily_reward_amount": "100000",
   "group_allocations": {
     "lp_percentage": "70",
     "holder_percentage": "30"
@@ -18,7 +18,7 @@
       "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
       "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "payout_frequency": "@every 4h",
+      "payout_frequency": "@every 12h",
       "memo": "LP XSHIB/XLM",
       "program_weight": 1.0,
       "excluded_accounts": [],
@@ -45,7 +45,7 @@
       "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
       "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "payout_frequency": "@every 4h",
+      "payout_frequency": "@every 12h",
       "memo": "Hold XSHIB",
       "program_weight": 1.0,
       "excluded_accounts": [],
@@ -69,7 +69,7 @@
       "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
       "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "payout_frequency": "@every 4h",
+      "payout_frequency": "@every 12h",
       "memo": "Hold NUNA",
       "program_weight": 1.0,
       "excluded_accounts": [],
@@ -89,7 +89,7 @@
       "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
       "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "payout_frequency": "@every 4h",
+      "payout_frequency": "@every 12h",
       "memo": "LP NUNA/XSHIB",
       "program_weight": 1.0,
       "excluded_accounts": [],
@@ -112,7 +112,7 @@
       "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
       "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
       "is_active": true,
-      "payout_frequency": "@every 4h",
+      "payout_frequency": "@every 12h",
       "memo": "LP XLM/NUNA",
       "program_weight": 1.0,
       "excluded_accounts": [],
@@ -125,6 +125,23 @@
       }
     }
   ],
+  "burn_config": {
+    "burn_wallet_address": "GB7FQ6XY3NYPBSWJSIWN76BFAI2T5KNUUXIJG5LU26YXO6AODL3SRDOG",
+    "burn_unclaimed_tokens": {
+      "enabled": true,
+      "asset_code": "XSHIB",
+      "asset_issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG"
+    },
+    "daily_burn": {
+      "enabled": true,
+      "asset_code": "XSHIB",
+      "asset_issuer": "GCN23IFNJOXUVS6WHGTSBALWXPMH7GSP5VEXA7V4PTPBR2ZFGTAYGDOG",
+      "amount_per_day": "10000",
+      "distribution_account_public_key": "GC4V2KGMUWYGDH7LOXC6COZ3G7BMDV2QD7JNR7MHCIPMEMI7T3YVUPQ5",
+      "distribution_account_secret_key": "SA7EEDR7GGQG2CCOGMJ3CV73GIUCNT7H7NLUVZOJCL37ZGCMFWILTZQC",
+      "memo": "Daily XSHIB Burn"
+    }
+  },
   "log_file_path": "./logs/",
   "log_level": "debug",
   "secret_key": "YOUR_MAIN_SYSTEM_SECRET_KEY_IF_NEEDED_ELSEWHERE",

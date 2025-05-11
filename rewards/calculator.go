@@ -11,7 +11,7 @@ import (
 	"github.com/munay/xshib-rewards-system/models"
 	"github.com/shopspring/decimal"
 	"github.com/sirupsen/logrus"
-	"errors" // Import errors package
+	// "errors" // Import errors package - No longer needed after removing checkTrustline
 	"github.com/stellar/go/clients/horizonclient"
 	"github.com/stellar/go/txnbuild"
 	"github.com/stellar/go/xdr"
@@ -76,26 +76,32 @@ func (c *Calculator) CalculateRewards(program models.RewardProgram, currentCycle
 }
 
 // getParticipantBalances obtiene los balances de los participantes del programa
-func (c *Calculator) getParticipantBalances(program models.RewardProgram) (map[string]string, error) {
+// Ahora devuelve map[string]models.AccountBalancesInfo
+func (c *Calculator) getParticipantBalances(program models.RewardProgram) (map[string]models.AccountBalancesInfo, error) {
 	switch program.Type {
 	case "holding":
 		if program.TargetAsset == nil {
 			return nil, fmt.Errorf("target_asset is required for program type '%s'", program.Type)
 		}
-		balances, err := c.fetchBalancesForAsset(program.TargetAsset)
+		balancesInfo, err := c.fetchBalancesForAsset(program.TargetAsset) // Cambiado el nombre de la variable
 		if err != nil {
 			return nil, fmt.Errorf("error getting participant balances for type '%s': %w", program.Type, err)
 		}
-		return balances, nil
+		return balancesInfo, nil // Devuelve balancesInfo
 	case "liquidity_pool":
 		if program.LiquidityProgram.PoolID == "" && len(program.LiquidityProgram.PoolAssets) < 2 {
 			return nil, fmt.Errorf("pool_id or at least two pool_assets are required for program type '%s'", program.Type)
 		}
-		balances, err := c.fetchLiquidityPoolShareBalances(program.LiquidityProgram)
+		// TODO: fetchLiquidityPoolShareBalances también necesitará ser actualizado para devolver map[string]models.AccountBalancesInfo
+		// Por ahora, para avanzar, podemos hacer que devuelva un error o un mapa vacío si se llama.
+		// O, si el usuario se enfoca en 'holding', podemos dejarlo para un paso posterior.
+		// Por simplicidad momentánea, asumiremos que el foco es 'holding' y esta parte se refactorizará después.
+		// Esto causará un error de compilación si se intenta usar con LP.
+		balancesInfo, err := c.fetchLiquidityPoolShareBalances(program.LiquidityProgram) // Esto necesitará cambiar
 		if err != nil {
 			return nil, fmt.Errorf("error getting participant balances for type '%s': %w", program.Type, err)
 		}
-		return balances, nil
+		return balancesInfo, nil // Esto necesitará cambiar
 	default:
 		logrus.WithField("type", program.Type).Error("Unsupported program type")
 		return nil, models.ErrUnsupportedProgramType
@@ -103,15 +109,14 @@ func (c *Calculator) getParticipantBalances(program models.RewardProgram) (map[s
 }
 
 // fetchBalancesForAsset fetches balances for a specific asset across all accounts.
-// Note: This is a simplified approach. Real-world scenarios might need pagination
-// or more targeted fetching based on known participants.
-func (c *Calculator) fetchBalancesForAsset(asset *models.Asset) (map[string]string, error) {
-	balances := make(map[string]string)
+// Ahora devuelve map[string]models.AccountBalancesInfo
+func (c *Calculator) fetchBalancesForAsset(programAsset *models.Asset) (map[string]models.AccountBalancesInfo, error) {
+	balancesInfo := make(map[string]models.AccountBalancesInfo) // Cambiado el tipo de mapa
 	client := c.horizonClient()
 
 	assetStr := "native"
-	if asset.Issuer != "" {
-		assetStr = fmt.Sprintf("%s:%s", asset.Code, asset.Issuer)
+	if programAsset.Issuer != "" {
+		assetStr = fmt.Sprintf("%s:%s", programAsset.Code, programAsset.Issuer)
 	}
 
 	// Request accounts holding the asset. Limit might need adjustment.
@@ -120,7 +125,7 @@ func (c *Calculator) fetchBalancesForAsset(asset *models.Asset) (map[string]stri
 		Limit: 200, // Adjust limit as needed, consider pagination for large holder counts
 	}
 
-	logrus.WithField("asset", assetStr).Info("Fetching account balances")
+	logrus.WithField("asset", assetStr).Info("Fetching account balances (for AccountBalancesInfo)")
 
 	// Loop through pages of accounts
 	pageCount := 0
@@ -152,59 +157,73 @@ func (c *Calculator) fetchBalancesForAsset(asset *models.Asset) (map[string]stri
 			"records_in_page": len(resp.Embedded.Records),
 		}).Trace("Processing account balances from page") // Changed to Trace
 
-		for _, account := range resp.Embedded.Records {
-			foundBalanceForAccount := false
-			for _, balance := range account.Balances {
-				if (balance.Asset.Type == "native" && asset.Issuer == "") || (balance.Asset.Code == asset.Code && balance.Asset.Issuer == asset.Issuer) {
-					balances[account.AccountID] = balance.Balance
-					foundBalanceForAccount = true
-					logrus.WithFields(logrus.Fields{
-						"asset":    assetStr,
-						"account":  account.AccountID,
-						"balance":  balance.Balance,
-					}).Trace("Found target asset balance for account") // Changed to Trace
-					break // Found the target asset balance for this account
+		for _, accountRecord := range resp.Embedded.Records { // accountRecord es horizon.Account
+			var targetBalanceStr string
+			foundTargetAsset := false
+			for _, b := range accountRecord.Balances { // b es horizon.Balance (asumiendo que el compilador estaba en lo cierto)
+				// Compara con programAsset (el activo que define la participación en el programa)
+				// Acceso directo a Type, Code, Issuer para horizon.Balance
+				if (b.Type == "native" && programAsset.Issuer == "") || (b.Code == programAsset.Code && b.Issuer == programAsset.Issuer) {
+					targetBalanceStr = b.Balance
+					foundTargetAsset = true
+					break
 				}
 			}
-			if !foundBalanceForAccount {
+
+			if foundTargetAsset {
+				targetBalDecimal, errConv := decimal.NewFromString(targetBalanceStr)
+				if errConv != nil {
+					logrus.WithError(errConv).WithFields(logrus.Fields{
+						"account": accountRecord.AccountID, "balance_str": targetBalanceStr, "asset": assetStr,
+					}).Warn("fetchBalancesForAsset: Failed to parse target asset balance string to decimal, skipping account for this asset.")
+					continue // Skip this account if its target balance is unparseable
+				}
+
+				// Almacenar la información completa
+				// accountRecord.Balances debería ser []horizon.Balance si el error anterior era correcto.
+				// models.AccountBalancesInfo.AllHorizonBalances ahora es []horizon.Balance.
+				balancesInfo[accountRecord.AccountID] = models.AccountBalancesInfo{
+					TargetBalanceDecimal: targetBalDecimal,
+					AllHorizonBalances:   accountRecord.Balances, // Asignación directa
+				}
 				logrus.WithFields(logrus.Fields{
-					"asset":   assetStr,
-					"account": account.AccountID,
-				}).Trace("Target asset balance not found for account in this page's records") // Changed to Trace
+					"asset":   assetStr, "account": accountRecord.AccountID, "target_balance": targetBalDecimal.String(),
+				}).Trace("Stored AccountBalancesInfo for account")
+			} else {
+				logrus.WithFields(logrus.Fields{
+					"asset": assetStr, "account": accountRecord.AccountID,
+				}).Trace("Target asset balance not found for account in this page's records")
 			}
 		}
 
 		// Check if there are records and if there's a next page
 		if len(resp.Embedded.Records) == 0 {
 			logrus.WithFields(logrus.Fields{
-				"asset": assetStr,
-				"page":  pageCount,
-			}).Debug("No records in this page, ending pagination.") // Changed to Debug from Info
+				"asset": assetStr, "page": pageCount,
+			}).Debug("No records in this page, ending pagination.")
 			break
 		}
 
 		if resp.Links.Next.Href == "" {
 			logrus.WithFields(logrus.Fields{
-				"asset": assetStr,
-				"page":  pageCount,
-			}).Debug("No next page link, ending pagination.") // Changed to Debug from Info
+				"asset": assetStr, "page": pageCount,
+			}).Debug("No next page link, ending pagination.")
 			break
 		}
 
 		// Prepare request for the next page
 		accountsRequest.Cursor = resp.Embedded.Records[len(resp.Embedded.Records)-1].PagingToken()
 		logrus.WithFields(logrus.Fields{
-			"asset":    assetStr,
-			"next_page_cursor": accountsRequest.Cursor,
-		}).Trace("Preparing for next page.") // Changed to Trace
+			"asset": assetStr, "next_page_cursor": accountsRequest.Cursor,
+		}).Trace("Preparing for next page.")
 	}
 
 	logrus.WithFields(logrus.Fields{
 		"asset":          assetStr,
-		"accounts_found": len(balances),
-	}).Info("Finished fetching balances")
+		"accounts_found": len(balancesInfo), // Usar balancesInfo
+	}).Info("Finished fetching balances (for AccountBalancesInfo)")
 
-	return balances, nil
+	return balancesInfo, nil // Devuelve balancesInfo
 }
 
 // constructLiquidityPoolID creates a liquidity pool ID from assets and fee
@@ -259,80 +278,60 @@ func isExcluded(accountID string, program models.RewardProgram) bool {
 
 // calculateRewardsFromBalances calcula las recompensas basadas en los balances, excluyendo cuentas especificadas.
 // Devuelve los payouts calculados, una lista de detalles de los participantes saltados, y el conteo de participantes elegibles.
-func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, balances map[string]string, currentCyclePayoutAmount decimal.Decimal) ([]*models.CalculatedPayout, []models.CalculationSkippedDetail, int) {
-	var totalEligibleBalanceDecimal decimal.Decimal = decimal.Zero // Use decimal for precision from the start
-	eligibleBalances := make(map[string]decimal.Decimal)           // Store eligible balances as decimal
+// AHORA ACEPTA map[string]models.AccountBalancesInfo
+func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, balancesInfo map[string]models.AccountBalancesInfo, currentCyclePayoutAmount decimal.Decimal) ([]*models.CalculatedPayout, []models.CalculationSkippedDetail, int) {
+	var totalEligibleBalanceDecimal decimal.Decimal = decimal.Zero
+	eligibleAccountInfos := make(map[string]models.AccountBalancesInfo) // Almacena AccountBalancesInfo para elegibles
 	skippedDetails := []models.CalculationSkippedDetail{}
-	// initialConsideredCount := len(balances) // Already available one level up
 
 	logrus.WithFields(logrus.Fields{
 		"program_id":      program.ProgramID,
-		"fetched_count":   len(balances), // This is total accounts fetched for asset/LP
+		"fetched_count":   len(balancesInfo),
 		"distributor":     program.DistributionAccountPublicKey,
 		"excluded_config": len(program.ExcludedAccounts),
 	}).Debug("Filtrando participantes y aplicando criterios de elegibilidad...")
 
 	// 1. Filter out excluded accounts and calculate total eligible balance
-	for accountID, balanceStr := range balances {
+	for accountID, accInfo := range balancesInfo {
+		targetBalanceOriginalStr := accInfo.TargetBalanceDecimal.String() // Para logging en skippedDetails
+
 		if isExcluded(accountID, program) {
 			logrus.WithFields(logrus.Fields{"program_id": program.ProgramID, "account": accountID}).Debug("Cuenta excluida por configuración.")
 			skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
 				AccountID:       accountID,
 				ProgramID:       program.ProgramID,
 				Reason:          "EXCLUDED_BY_CONFIG",
-				OriginalBalance: balanceStr,
+				OriginalBalance: targetBalanceOriginalStr,
 			})
 			continue
 		}
 
-		balanceDecimal, err := decimal.NewFromString(balanceStr)
-		if err != nil {
-			logrus.WithFields(logrus.Fields{"account": accountID, "balance": balanceStr, "error": err}).Warn("No se pudo convertir el balance a decimal, ignorando cuenta.")
-			skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
-				AccountID:       accountID,
-				ProgramID:       program.ProgramID,
-				Reason:          "BALANCE_PARSE_ERROR",
-				OriginalBalance: balanceStr,
-				Details:         err.Error(),
-			})
-			continue
-		}
+		// accInfo.TargetBalanceDecimal ya es decimal.Decimal, no se necesita parseo aquí.
+		// El chequeo de error de parseo se hizo en fetchBalancesForAsset.
 
-		if balanceDecimal.LessThanOrEqual(decimal.Zero) {
-			logrus.WithFields(logrus.Fields{"program_id": program.ProgramID, "account": accountID, "balance": balanceStr}).Debug("Balance es cero o negativo, excluyendo de elegibles.")
+		if accInfo.TargetBalanceDecimal.LessThanOrEqual(decimal.Zero) {
+			logrus.WithFields(logrus.Fields{"program_id": program.ProgramID, "account": accountID, "balance": targetBalanceOriginalStr}).Debug("Balance es cero o negativo, excluyendo de elegibles.")
 			skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
 				AccountID:       accountID,
 				ProgramID:       program.ProgramID,
 				Reason:          "BALANCE_ZERO_OR_NEGATIVE",
-				OriginalBalance: balanceStr,
+				OriginalBalance: targetBalanceOriginalStr,
 			})
 			continue
 		}
-
-		// Minimum balance checks have been removed.
-		// The BALANCE_ZERO_OR_NEGATIVE check (above) ensures only positive balances proceed.
-		// The REWARD_ASSET_TRUSTLINE check (below) ensures they can receive the reward.
 		
-		// Check for Reward Asset Trustline (if not XLM)
-		if program.RewardAsset.Code != "XLM" {
-			hasTrustline, errTrust := c.checkTrustline(accountID, program.RewardAsset)
-			if errTrust != nil {
-				rewardAssetStr := program.RewardAsset.Code
-				if program.RewardAsset.Issuer != "" {
-					rewardAssetStr = fmt.Sprintf("%s:%s", program.RewardAsset.Code, program.RewardAsset.Issuer)
+		// Check for Reward Asset Trustline (if not XLM) - OPTIMIZADO
+		if program.RewardAsset.Code != "XLM" { // Asumimos que XLM nativo siempre tiene "trustline"
+			hasTrustline := false
+			// accInfo.AllHorizonBalances es ahora []horizon.Balance
+			for _, b := range accInfo.AllHorizonBalances { // Itera sobre los balances ya recuperados (b es horizon.Balance)
+				// Acceso directo a Type, Code, Issuer para horizon.Balance
+				if b.Type != "native" && b.Code == program.RewardAsset.Code && b.Issuer == program.RewardAsset.Issuer {
+					hasTrustline = true
+					break
 				}
-				logrus.WithFields(logrus.Fields{
-					"program_id": program.ProgramID, "account": accountID, "reward_asset": rewardAssetStr, "error": errTrust,
-				}).Error("Error checking trustline for reward asset, skipping participant.")
-				skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
-					AccountID:       accountID,
-					ProgramID:       program.ProgramID,
-					Reason:          "REWARD_ASSET_TRUSTLINE_CHECK_ERROR",
-					OriginalBalance: balanceStr,
-					Details:         errTrust.Error(),
-				})
-				continue
 			}
+			
 			if !hasTrustline {
 				rewardAssetStr := program.RewardAsset.Code
 				if program.RewardAsset.Issuer != "" {
@@ -340,37 +339,38 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 				}
 				logrus.WithFields(logrus.Fields{
 					"program_id": program.ProgramID, "account": accountID, "reward_asset": rewardAssetStr,
-				}).Debug("Account does not have trustline for reward asset, skipping.")
+				}).Debug("Account does not have trustline for reward asset (checked from existing balances), skipping.")
 				skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
 					AccountID:       accountID,
 					ProgramID:       program.ProgramID,
 					Reason:          "NO_REWARD_ASSET_TRUSTLINE",
-					OriginalBalance: balanceStr,
-					Details:         fmt.Sprintf("Missing trustline for %s", rewardAssetStr),
+					OriginalBalance: targetBalanceOriginalStr,
+					Details:         fmt.Sprintf("Missing trustline for %s (checked from existing balances)", rewardAssetStr),
 				})
 				continue
 			}
 		}
 
-		eligibleBalances[accountID] = balanceDecimal
-		totalEligibleBalanceDecimal = totalEligibleBalanceDecimal.Add(balanceDecimal)
+		eligibleAccountInfos[accountID] = accInfo
+		totalEligibleBalanceDecimal = totalEligibleBalanceDecimal.Add(accInfo.TargetBalanceDecimal)
 	}
 
 	logrus.WithFields(logrus.Fields{
 		"program_id":             program.ProgramID,
-		"eligible_count":         len(eligibleBalances),
+		"eligible_count":         len(eligibleAccountInfos),
 		"total_eligible_balance": totalEligibleBalanceDecimal.String(),
 	}).Debug("Filtrado y suma de balances elegibles completado.")
 
-	// 2. Calculate rewards based on eligible balances using currentCyclePayoutAmount
-	// totalRewardDecimal is now currentCyclePayoutAmount, passed as an argument.
-	// No need to parse program.TotalRewardAmountPerPayout anymore.
-
 	payouts := []*models.CalculatedPayout{}
 	if totalEligibleBalanceDecimal.GreaterThan(decimal.Zero) && currentCyclePayoutAmount.GreaterThan(decimal.Zero) {
-		for accountID, balanceDecimal := range eligibleBalances {
+		for accountID, accInfo := range eligibleAccountInfos {
+			balanceDecimal := accInfo.TargetBalanceDecimal // Usar el TargetBalanceDecimal almacenado
 			proportion := balanceDecimal.Div(totalEligibleBalanceDecimal)
 			rewardAmountDecimal := proportion.Mul(currentCyclePayoutAmount)
+
+			// Asegurar que la recompensa se trunca/redondea a la precisión del activo antes de las comprobaciones
+			// Aunque para Stellar, los montos se envían con 7 decimales, la comparación de umbral debe ser clara.
+			// Por ahora, asumimos que rewardAmountDecimal ya tiene la precisión adecuada para la comparación.
 
 			if rewardAmountDecimal.LessThanOrEqual(decimal.Zero) {
 				logrus.WithFields(logrus.Fields{
@@ -381,8 +381,27 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 					AccountID:       accountID,
 					ProgramID:       program.ProgramID,
 					Reason:          "CALCULATED_REWARD_IS_ZERO_OR_NEGATIVE",
-					OriginalBalance: balanceDecimal.String(),
-					Details:         fmt.Sprintf("Calculated: %s", rewardAmountDecimal.StringFixed(7)),
+					OriginalBalance: balanceDecimal.String(), 
+					Details:         fmt.Sprintf("Calculated Reward: %s", rewardAmountDecimal.StringFixed(7)),
+				})
+				continue
+			}
+
+			// NUEVO: Comprobar si la recompensa es menor que el umbral mínimo de 1 unidad.
+			minimumPayoutThreshold := decimal.NewFromInt(1)
+			if rewardAmountDecimal.LessThan(minimumPayoutThreshold) {
+				logrus.WithFields(logrus.Fields{
+					"program_id":        program.ProgramID,
+					"account":           accountID,
+					"calculated_reward": rewardAmountDecimal.StringFixed(7),
+					"minimum_threshold": minimumPayoutThreshold.String(),
+				}).Info("Monto de recompensa calculado está por debajo del umbral mínimo de pago (1), saltando pago.")
+				skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
+					AccountID:       accountID,
+					ProgramID:       program.ProgramID,
+					Reason:          "REWARD_BELOW_MINIMUM_THRESHOLD",
+					OriginalBalance: balanceDecimal.String(), // Balance del activo objetivo del participante
+					Details:         fmt.Sprintf("Calculated Reward: %s, Minimum Payout: %s", rewardAmountDecimal.StringFixed(7), minimumPayoutThreshold.String()),
 				})
 				continue
 			}
@@ -394,7 +413,7 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 
 			payout := &models.CalculatedPayout{
 				Account: accountID,
-				Amount:  rewardAmountDecimal.StringFixed(7), // Format with 7 decimal places for Stellar
+				Amount:  rewardAmountDecimal.StringFixed(7),
 				Paid:    false,
 			}
 			payouts = append(payouts, payout)
@@ -405,13 +424,12 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 			"total_eligible_balance": totalEligibleBalanceDecimal.String(),
 			"cycle_payout_amount":    currentCyclePayoutAmount.String(),
 		}).Warn("No se generaron pagos porque el balance total elegible o el monto de recompensa del ciclo es cero o menor.")
-		// Add all initially eligible participants to skippedDetails
-		for accountID, bal := range eligibleBalances {
+		for accountID, accInfo := range eligibleAccountInfos { // Iterar sobre eligibleAccountInfos
 			skippedDetails = append(skippedDetails, models.CalculationSkippedDetail{
 				AccountID:       accountID,
 				ProgramID:       program.ProgramID,
 				Reason:          "NO_REWARD_OR_NO_ELIGIBLE_BALANCE",
-				OriginalBalance: bal.String(),
+				OriginalBalance: accInfo.TargetBalanceDecimal.String(), // Usar TargetBalanceDecimal
 				Details:         fmt.Sprintf("Total Eligible Balance: %s, Cycle Reward: %s", totalEligibleBalanceDecimal.String(), currentCyclePayoutAmount.String()),
 			})
 		}
@@ -421,16 +439,17 @@ func (c *Calculator) calculateRewardsFromBalances(program models.RewardProgram, 
 		"program_id":             program.ProgramID,
 		"total_eligible_balance": totalEligibleBalanceDecimal.String(),
 		"cycle_payout_amount":    currentCyclePayoutAmount.String(),
-		"eligible_accounts":      len(eligibleBalances), // Accounts that passed initial filters
+		"eligible_accounts":      len(eligibleAccountInfos),
 		"payouts_generated":      len(payouts),
 		"skipped_in_calc":        len(skippedDetails),
 	}).Info("Cálculo de recompensas para cuentas elegibles completado")
-	return payouts, skippedDetails, len(eligibleBalances)
+	return payouts, skippedDetails, len(eligibleAccountInfos)
 }
 
 // fetchLiquidityPoolShareBalances fetches balances of liquidity pool shares for participants.
-func (c *Calculator) fetchLiquidityPoolShareBalances(lpConfig models.LiquidityProgramConfig) (map[string]string, error) {
-	balances := make(map[string]string)
+// TODO: Esta función también necesita ser actualizada para devolver map[string]models.AccountBalancesInfo
+func (c *Calculator) fetchLiquidityPoolShareBalances(lpConfig models.LiquidityProgramConfig) (map[string]models.AccountBalancesInfo, error) {
+	balancesInfo := make(map[string]models.AccountBalancesInfo)
 	client := c.horizonClient()
 
 	// Determine the liquidity pool ID
@@ -500,83 +519,97 @@ func (c *Calculator) fetchLiquidityPoolShareBalances(lpConfig models.LiquidityPr
 		Limit:         200, // Adjust limit as needed, consider pagination
 	}
 
-	logrus.WithField("pool_id", poolID).Info("Fetching liquidity pool share balances")
+	logrus.WithField("pool_id", poolID).Info("Fetching liquidity pool share balances (for AccountBalancesInfo)")
 
 	// Loop through pages of accounts
+	pageCount := 0
 	for {
+		pageCount++
+		logrus.WithFields(logrus.Fields{
+			"pool_id": poolID, "page": pageCount, "cursor": accountsRequest.Cursor,
+		}).Trace("Fetching page of LP share balances")
+
 		resp, err := client.Accounts(accountsRequest)
 		if err != nil {
 			hErr := horizonclient.GetError(err)
 			if hErr != nil {
 				logrus.WithFields(logrus.Fields{
-					"status": hErr.Problem.Status,
-					"detail": hErr.Problem.Detail,
-				}).Error("Horizon error fetching accounts for liquidity pool shares")
+					"pool_id": poolID, "page": pageCount, "status": hErr.Problem.Status, "detail": hErr.Problem.Detail,
+				}).Error("Horizon error fetching accounts page for LP shares")
 			}
-			return nil, fmt.Errorf("error fetching accounts from Horizon for liquidity pool shares: %w", err)
+			return nil, fmt.Errorf("error fetching accounts page %d for LP shares from Horizon: %w", pageCount, err)
 		}
 
-		for _, account := range resp.Embedded.Records {
-			for _, balance := range account.Balances {
-				// Check if the balance is for the specific liquidity pool share
-				if balance.Asset.Type == "liquidity_pool_shares" && balance.LiquidityPoolId == poolID {
-					balances[account.AccountID] = balance.Balance
-					break // Found the liquidity pool share balance for this account
+		logrus.WithFields(logrus.Fields{
+			"pool_id": poolID, "page": pageCount, "records_in_page": len(resp.Embedded.Records),
+		}).Trace("Processing LP share balances from page")
+
+		for _, accountRecord := range resp.Embedded.Records { // accountRecord es horizonclient.Account
+			var lpShareBalanceStr string
+			foundLPShares := false
+			for _, b := range accountRecord.Balances { // b es horizon.Balance (asumiendo que el compilador estaba en lo cierto sobre el tipo de accountRecord.Balances)
+				// El tipo de asset para participaciones de LP es "liquidity_pool_shares"
+				// y debemos comparar LiquidityPoolID con el poolID que estamos buscando.
+				// Nota: horizon.Balance tiene LiquidityPoolID, mientras que horizonclient.Balance tiene LiquidityPoolId. -> El compilador indica que es LiquidityPoolId para horizon.Balance
+				// Asumimos que accountRecord.Balances es []horizon.Balance según el cambio en models.go
+				if b.Type == "liquidity_pool_shares" && b.LiquidityPoolId == poolID { // Corregido a LiquidityPoolId
+					lpShareBalanceStr = b.Balance
+					foundLPShares = true
+					break
 				}
 			}
+
+			if foundLPShares {
+				lpShareDecimal, errConv := decimal.NewFromString(lpShareBalanceStr)
+				if errConv != nil {
+					logrus.WithError(errConv).WithFields(logrus.Fields{
+						"account": accountRecord.AccountID, "lp_shares_str": lpShareBalanceStr, "pool_id": poolID,
+					}).Warn("fetchLiquidityPoolShareBalances: Failed to parse LP share balance string to decimal, skipping account for this LP.")
+					continue
+				}
+
+				balancesInfo[accountRecord.AccountID] = models.AccountBalancesInfo{
+					TargetBalanceDecimal: lpShareDecimal,
+					AllHorizonBalances:   accountRecord.Balances, // Asumiendo que accountRecord.Balances es []horizon.Balance
+				}
+				logrus.WithFields(logrus.Fields{
+					"pool_id": poolID, "account": accountRecord.AccountID, "lp_shares": lpShareDecimal.String(),
+				}).Trace("Stored AccountBalancesInfo for LP participant")
+			} else {
+				// Esto no debería ocurrir si la consulta a Horizon por LiquidityPool es correcta,
+				// ya que solo debería devolver cuentas que tienen participaciones en ese LP.
+				logrus.WithFields(logrus.Fields{
+					"pool_id": poolID, "account": accountRecord.AccountID,
+				}).Warn("LP shares not found for account in records, though account was returned by LP query.")
+			}
 		}
 
-		// Check if there are records and if there's a next page
 		if len(resp.Embedded.Records) == 0 {
-			// No records in this page, break the loop
+			logrus.WithFields(logrus.Fields{
+				"pool_id": poolID, "page": pageCount,
+			}).Debug("No records in this page for LP shares, ending pagination.")
 			break
 		}
 
 		if resp.Links.Next.Href == "" {
-			// No next page link, break the loop
-		} else {
-			// Prepare request for the next page
-			accountsRequest.Cursor = resp.Embedded.Records[len(resp.Embedded.Records)-1].PagingToken()
+			logrus.WithFields(logrus.Fields{
+				"pool_id": poolID, "page": pageCount,
+			}).Debug("No next page link for LP shares, ending pagination.")
+			break
 		}
+		accountsRequest.Cursor = resp.Embedded.Records[len(resp.Embedded.Records)-1].PagingToken()
+		logrus.WithFields(logrus.Fields{
+			"pool_id": poolID, "next_page_cursor": accountsRequest.Cursor,
+		}).Trace("Preparing for next page of LP shares.")
 	}
 
 	logrus.WithFields(logrus.Fields{
 		"pool_id":        poolID,
-		"accounts_found": len(balances),
-	}).Info("Finished fetching liquidity pool share balances")
+		"accounts_found": len(balancesInfo),
+	}).Info("Finished fetching LP share balances (for AccountBalancesInfo)")
 
-	return balances, nil
+	return balancesInfo, nil
 }
 
-
-// checkTrustline verifica si una cuenta tiene una línea de confianza para un activo específico.
-// Similar to PayoutExecutor.checkTrustline but adapted for Calculator.
-func (c *Calculator) checkTrustline(accountID string, asset models.Asset) (bool, error) {
-	// No se necesita verificar trustline para XLM nativo
-	if asset.Issuer == "" && asset.Code == "XLM" {
-		return true, nil
-	}
-
-	client := c.horizonClient()
-	if client == nil {
-		return false, fmt.Errorf("horizon client no inicializado para checkTrustline en Calculator")
-	}
-	accountRequest := horizonclient.AccountRequest{AccountID: accountID}
-	accountDetails, err := client.AccountDetail(accountRequest)
-	if err != nil {
-		var herr *horizonclient.Error
-		if errors.As(err, &herr) && herr.Problem.Status == 404 {
-			logrus.WithField("account_id", accountID).Warn("checkTrustline (Calculator): Cuenta no encontrada en Horizon.")
-			return false, nil // Cuenta no existe, por lo tanto no tiene trustline.
-		}
-		logrus.WithError(err).WithField("account_id", accountID).Error("checkTrustline (Calculator): Error fetching account details")
-		return false, fmt.Errorf("error al obtener detalles de cuenta %s para checkTrustline (Calculator): %w", accountID, err)
-	}
-
-	for _, balance := range accountDetails.Balances {
-		if balance.Asset.Type != "native" && balance.Asset.Code == asset.Code && balance.Asset.Issuer == asset.Issuer {
-			return true, nil // Trustline encontrada
-		}
-	}
-	return false, nil // Trustline no encontrada
-}
+// La función checkTrustline original ha sido eliminada ya que la lógica optimizada
+// ahora está integrada en calculateRewardsFromBalances usando AllHorizonBalances.

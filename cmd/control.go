@@ -284,7 +284,7 @@ var manualPayoutCmd = &cobra.Command{
 		}
 		logrus.Infof("Cálculo previo para pago manual completado para %s. Omitidos en cálculo: %d", selectedProgram.ProgramID, len(skippedCalcDetailsPayout))
 
-		payoutExecReport, executionErr := appCtx.PayoutExecutor.ExecutePayouts(cfg, *selectedProgram)
+		payoutExecReport, executionErr := appCtx.PayoutExecutor.ExecutePayouts(appCtx, cfg, *selectedProgram) // Pass appCtx
 		
 		if executionErr != nil {
 			logrus.WithError(executionErr).WithFields(logrus.Fields{

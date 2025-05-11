@@ -6,7 +6,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/munay/xshib-rewards-system/config" // Added import
 	"github.com/munay/xshib-rewards-system/models"
+	"github.com/munay/xshib-rewards-system/rewards" // Added import
 	"github.com/munay/xshib-rewards-system/stellar"
 
 	"github.com/robfig/cron/v3"
@@ -72,23 +74,97 @@ func (s *Scheduler) IsTaskRunning(id string) bool {
 }
 
 // NewScheduler crea una nueva instancia del planificador
-func NewScheduler() *Scheduler {
+func NewScheduler(appCtxProvider func() interface{}) *Scheduler { // Use a provider to avoid import cycles
 	s := &Scheduler{
-		cron:     cron.New(cron.WithSeconds()),
+		cron:     cron.New(cron.WithSeconds()), // Consider cron.WithParser for "@daily" if not default
 		entryIDs: make(map[string]cron.EntryID),
+		specs:    make(map[string]string),
 		mutex:    sync.RWMutex{},
 	}
 
-	// Agregar tarea periódica de sincronización con Stellar
+	// Standard stellar_sync task
 	s.AddTask("stellar_sync", "@every 5m", func() {
-		payoutsCache := models.NewPayoutsCache()
-		err := stellar.SyncWithNetwork(payoutsCache)
-		if err != nil {
-			logrus.WithError(err).Error("Error al sincronizar con la red Stellar")
+		// Access AppContext carefully
+		rawAppCtx := appCtxProvider()
+		if appCtx, ok := rawAppCtx.(interface {
+			GetPayoutsCache() *models.PayoutsCache
+		}); ok {
+			payoutsCache := appCtx.GetPayoutsCache()
+			if payoutsCache == nil {
+				logrus.Error("PayoutsCache is nil in stellar_sync task")
+				return
+			}
+			err := stellar.SyncWithNetwork(payoutsCache)
+			if err != nil {
+				logrus.WithError(err).Error("Error al sincronizar con la red Stellar")
+			} else {
+				logrus.Info("Sincronización con la red Stellar completada exitosamente")
+			}
 		} else {
-			logrus.Info("Sincronización con la red Stellar completada exitosamente")
+			logrus.Error("Could not get AppContext or PayoutsCache for stellar_sync task")
 		}
 	})
+
+	// Add Daily Burn Task if enabled
+	// Access AppContext carefully to get config and payout executor
+	rawAppCtx := appCtxProvider()
+	if appCtx, ok := rawAppCtx.(interface {
+		GetConfig() *config.Config // Corrected type
+		GetPayoutExecutor() *rewards.PayoutExecutor // Corrected type
+		// Add GetHorizonClient if PerformDailyBurn needs it directly and PayoutExecutor doesn't expose it
+	}); ok {
+		cfg := appCtx.GetConfig()
+		payoutExec := appCtx.GetPayoutExecutor()
+
+		if cfg == nil {
+			logrus.Error("Config is nil, cannot schedule daily burn task")
+			return s
+		}
+		if payoutExec == nil {
+			logrus.Error("PayoutExecutor is nil, cannot schedule daily burn task")
+			return s
+		}
+
+		if cfg.BurnConfig.DailyBurn.Enabled {
+			dailyBurnSchedule := "@daily" // Runs at midnight
+			// Or use a specific time like "0 0 1 * * *" for 1 AM server time
+			// dailyBurnSchedule = "0 0 1 * * *" // Example: 1 AM daily
+
+			s.AddTask("daily_token_burn", dailyBurnSchedule, func() {
+				logrus.Info("Executing daily token burn task")
+				burnSummary, err := payoutExec.PerformDailyBurn(cfg)
+				if err != nil {
+					logrus.WithError(err).Error("Error performing daily token burn")
+					// Even if there's an error, burnSummary might contain partial info (e.g., failed status)
+				}
+				if burnSummary != nil {
+					// Access AppContext again to add the summary
+					// This is a bit repetitive, consider if appCtx can be captured by this closure
+					// For now, re-fetch via provider for safety, though it might be the same instance.
+					currentAppCtxRaw := appCtxProvider()
+					if currentAppCtx, ok := currentAppCtxRaw.(interface {
+						AddDailyBurnSummary(summary models.BurnOperationSummary)
+					}); ok {
+						currentAppCtx.AddDailyBurnSummary(*burnSummary)
+						logrus.WithFields(logrus.Fields{
+							"status": burnSummary.Status,
+							"amount": burnSummary.AmountBurned,
+							"tx":     burnSummary.TransactionID,
+						}).Info("Daily token burn attempt processed and summary stored.")
+					} else {
+						logrus.Error("Could not get AppContext to store daily burn summary.")
+					}
+				}
+				if err == nil { // Log success only if no error from PerformDailyBurn
+					logrus.Info("Daily token burn task completed successfully (transaction-wise).")
+				}
+			})
+		} else {
+			logrus.Info("Daily token burn is disabled in config.")
+		}
+	} else {
+		logrus.Error("Could not get AppContext, Config, or PayoutExecutor for scheduling daily burn task")
+	}
 
 	return s
 }

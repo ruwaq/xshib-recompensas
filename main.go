@@ -7,8 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
-
-	// "strings" // No longer needed after removing old printPayoutSummary
+	"strings" // Re-added for countdown display
 	"syscall"
 	"time"
 
@@ -33,11 +32,14 @@ import (
 
 // Global instances
 var (
-	globalAppCtx    *appcontext.AppContext
-	configWatcher   *fsnotify.Watcher // Added watcher instance
-	reloadScheduled bool              // Flag to debounce reloads
-	reloadMutex     sync.Mutex        // Mutex to protect reloadScheduled flag
-	reloadDebounce  = 2 * time.Second // Debounce duration
+	globalAppCtx        *appcontext.AppContext
+	configWatcher       *fsnotify.Watcher // Added watcher instance
+	reloadScheduled     bool              // Flag to debounce reloads
+	reloadMutex         sync.Mutex        // Mutex to protect reloadScheduled flag
+	reloadDebounce      = 2 * time.Second // Debounce duration
+	initialRunOnce      sync.Once         // To ensure initialRunPrograms runs only once
+	stopCountdownChan   chan struct{}     // Channel to signal countdown goroutine to stop
+	countdownMutex      sync.Mutex        // To protect access to stopCountdownChan
 )
 
 // ANSI color codes
@@ -78,21 +80,69 @@ func main() {
 	payoutsCacheInstance := models.NewPayoutsCache()
 	calculatorInstance := rewards.NewCalculator(cfg, horizonClientGetter, payoutsCacheInstance)
 	payoutExecutorInstance := rewards.NewPayoutExecutor(horizonClientGetter, payoutsCacheInstance)
-	schedulerInstance := scheduler.NewScheduler()
 
-	// Initialize globalAppCtx
+	// appCtxProvider function
+	appCtxProvider := func() interface{} {
+		// This function needs to return an interface that scheduler.NewScheduler can use
+		// to get Config and PayoutExecutor.
+		// We need to ensure globalAppCtx is initialized before scheduler.NewScheduler is called,
+		// or pass the necessary components directly if globalAppCtx isn't ready.
+		// For now, assuming globalAppCtx will be ready or we adjust initialization order.
+		// Let's ensure globalAppCtx is initialized first, then scheduler.
+		return globalAppCtx
+	}
+
+	// Initialize globalAppCtx first
 	globalAppCtx = &appcontext.AppContext{
 		Config:         cfg,
 		Calculator:     calculatorInstance,
 		PayoutExecutor: payoutExecutorInstance,
-		Scheduler:      schedulerInstance,
+		// Scheduler will be set after its initialization
 		PayoutsCache:   payoutsCacheInstance,
 		LogFile:        logFile,
 	}
 
-	logrus.Info("Iniciando ciclo inicial de cálculo y pago inmediato...")
-	initialRunPrograms(globalAppCtx)
-	logrus.Info("Ciclo inicial de cálculo y pago inmediato completado.")
+	// Now initialize schedulerInstance using the provider
+	// The provider will return the globalAppCtx which now has Config and PayoutExecutor
+	schedulerInstance := scheduler.NewScheduler(appCtxProvider)
+	globalAppCtx.Scheduler = schedulerInstance // Assign scheduler to globalAppCtx
+
+	// Original globalAppCtx initialization (now split)
+	/*
+	globalAppCtx = &appcontext.AppContext{
+		Config:         cfg,
+		Calculator:     calculatorInstance,
+		PayoutExecutor: payoutExecutorInstance,
+		Scheduler:      schedulerInstance, // This was the original line
+		PayoutsCache:   payoutsCacheInstance,
+		LogFile:        logFile,
+	}
+	*/
+	// The rest of the main function continues here
+	initialRunOnce.Do(func() {
+		logrus.Info("Ejecutando ciclo inicial de cálculo y pago inmediato para todos los programas activos (SOLO UNA VEZ POR INICIO DE APP)...")
+		initialRunPrograms(globalAppCtx) // Runs reward programs
+		logrus.Info("Ciclo inicial de cálculo y pago inmediato (una sola vez) para programas de recompensa completado.")
+
+		// Also perform an initial daily burn if enabled
+		if globalAppCtx.Config != nil && globalAppCtx.Config.BurnConfig.DailyBurn.Enabled {
+			logrus.Info("Ejecutando quema diaria inicial de tokens (SOLO UNA VEZ POR INICIO DE APP)...")
+			dailyBurnSummary, err := globalAppCtx.PayoutExecutor.PerformDailyBurn(globalAppCtx.Config)
+			if err != nil {
+				logrus.WithError(err).Error("[INITIAL RUN] Error durante la quema diaria inicial de tokens.")
+			}
+			if dailyBurnSummary != nil {
+				globalAppCtx.AddDailyBurnSummary(*dailyBurnSummary) // Store its summary
+				logrus.WithFields(logrus.Fields{
+					"status": dailyBurnSummary.Status,
+					"amount": dailyBurnSummary.AmountBurned,
+					"tx":     dailyBurnSummary.TransactionID,
+				}).Info("[INITIAL RUN] Intento de quema diaria inicial procesado.")
+			}
+		} else {
+			logrus.Info("[INITIAL RUN] La quema diaria inicial de tokens está deshabilitada o la configuración no está disponible.")
+		}
+	})
 
 	globalAppCtx.Scheduler.Start()
 	logrus.Info("Planificador de tareas iniciado")
@@ -104,6 +154,31 @@ func main() {
 	cmd.Execute(globalAppCtx)
 }
 
+// Define GetConfig, GetPayoutExecutor, GetPayoutsCache methods on AppContext if they don't exist,
+// or ensure the interface assertion in scheduler.go matches existing methods.
+// For scheduler.go, the interface looks for:
+// GetConfig() *config.Config
+// GetPayoutExecutor() *rewards.PayoutExecutor
+// GetPayoutsCache() *models.PayoutsCache
+
+// Add these getter methods to appcontext.AppContext if not present
+// File: appcontext/context.go
+/*
+func (ac *AppContext) GetConfig() *config.Config {
+	return ac.Config
+}
+
+func (ac *AppContext) GetPayoutExecutor() *rewards.PayoutExecutor {
+	return ac.PayoutExecutor
+}
+
+func (ac *AppContext) GetPayoutsCache() *models.PayoutsCache {
+	return ac.PayoutsCache
+}
+*/
+
+// Corrected: The logInitialConfigDebug function starts here.
+// The duplicated block above this comment was the source of the syntax error.
 func logInitialConfigDebug(cfg *config.Config) {
 	logrus.Info("--- INICIO DEBUG CONFIGURACIÓN CARGADA (RAW) ---")
 	logrus.Infof("Configuración cargada exitosamente usando LoadConfigRaw. Network: %s, HorizonURL: %s", cfg.Network, cfg.HorizonURL)
@@ -175,8 +250,46 @@ func cleanup(logFileToClose *os.File, appCtx *appcontext.AppContext) {
 		}
 		appCtx.StandbyMutex.Unlock()
 	}
+
+	// Stop any active countdown
+	countdownMutex.Lock()
+	if stopCountdownChan != nil {
+		close(stopCountdownChan)
+		stopCountdownChan = nil
+		fmt.Printf("\r%s\n", strings.Repeat(" ", 50)) // Clear countdown line
+		logrus.Info("Countdown goroutine signaled to stop during cleanup.")
+	}
+	countdownMutex.Unlock()
+
 	logrus.Info("Limpieza completada.")
 }
+
+// displayCountdown shows a real-time countdown to the nextRunTime.
+func displayCountdown(nextRunTime time.Time, stopChan <-chan struct{}) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	// Clear line once at the start in case of previous partial output
+	fmt.Printf("\r%s\r", strings.Repeat(" ", 60)) 
+
+	for {
+		select {
+		case <-ticker.C:
+			remaining := time.Until(nextRunTime)
+			if remaining <= 0 {
+				fmt.Printf("\r%s%s*** INICIANDO CICLO AHORA ***%s%s\n", ColorBold, ColorGreen, ColorReset, strings.Repeat(" ", 20)) // Clear line and print
+				return
+			}
+			// \r moves cursor to beginning of line. Print spaces to clear previous output.
+			fmt.Printf("\r%sPróximo ciclo en: %s%s%s %s", ColorCyan, ColorBold, utils.FormatDuration(remaining), ColorReset+ColorCyan, strings.Repeat(" ", 5))
+		case <-stopChan:
+			fmt.Printf("\r%s\n", strings.Repeat(" ", 60)) // Clear the countdown line
+			logrus.Debug("Countdown display goroutine stopped.")
+			return
+		}
+	}
+}
+
 
 func setupSignalHandler(logFileToClose *os.File, appCtx *appcontext.AppContext) {
 	sigChan := make(chan os.Signal, 1)
@@ -228,6 +341,16 @@ func reloadConfigAndReschedule(appCtx *appcontext.AppContext) {
 				appCtx.StandbyWakeupTimer = nil
 			}
 			appCtx.StandbyMutex.Unlock()
+			
+			// Stop any active countdown before stopping scheduler
+			countdownMutex.Lock()
+			if stopCountdownChan != nil {
+				close(stopCountdownChan)
+				stopCountdownChan = nil
+				fmt.Printf("\r%s\n", strings.Repeat(" ", 50)) // Clear countdown line
+				logrus.Info("WATCHER: Countdown goroutine signaled to stop due to config reload.")
+			}
+			countdownMutex.Unlock()
 
 			appCtx.Scheduler.Stop()
 			logrus.Info("WATCHER: Tareas antiguas detenidas y temporizador de reactivación cancelado.")
@@ -319,6 +442,7 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 				taskID,
 				programForRun.PayoutFrequency, // Use PayoutFrequency for the combined task
 				func() {
+					logrus.Infof("SCHEDULER_TASK_TRIGGER: Tarea %s (frecuencia configurada: %s) disparada por el planificador.", taskID, programForRun.PayoutFrequency)
 					appCtx.ExecutionLock.Lock()
 					defer appCtx.ExecutionLock.Unlock()
 					logrus.Infof("LOCK ACQUIRED for combined task: %s", programForRun.ProgramID)
@@ -349,6 +473,8 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 					// --- Dynamic Payout Amount Calculation ---
 					var currentCyclePayoutAmountDecimal decimal.Decimal
 					var calcErrForCycleAmount error
+					var numPayoutsToday int // Declarar numPayoutsToday aquí
+					var errFreq error       // Declarar errFreq aquí también si se usa fuera del if/else
 
 					totalDailyRewardDecimal, err := decimal.NewFromString(appCtx.Config.TotalDailyRewardAmount)
 					if err != nil {
@@ -404,21 +530,36 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 								}
 								programDailyShareDecimal := programWeightDecimal.Div(totalWeightInGroup).Mul(dailyAmountForGroup)
 
-								numPayoutsToday, errFreq := utils.CalculatePayoutsPerDay(latestProgramDetailsCalc.PayoutFrequency)
+								numPayoutsToday, errFreq = utils.CalculatePayoutsPerDay(latestProgramDetailsCalc.PayoutFrequency) // Usar = en lugar de :=
 								if errFreq != nil {
 									logrus.WithError(errFreq).WithField("program_id", latestProgramDetailsCalc.ProgramID).Error("Error calculating payouts per day from frequency")
 									currentCyclePayoutAmountDecimal = decimal.Zero
 									calcErrForCycleAmount = fmt.Errorf("invalid frequency for program %s: %w", latestProgramDetailsCalc.ProgramID, errFreq)
+									numPayoutsToday = -1 // Indicar error o valor no calculado
 								} else if numPayoutsToday == 0 {
 									logrus.WithField("program_id", latestProgramDetailsCalc.ProgramID).Error("Calculated payouts per day is zero, cannot determine cycle amount.")
 									currentCyclePayoutAmountDecimal = decimal.Zero
 									calcErrForCycleAmount = fmt.Errorf("payouts per day is zero for program %s", latestProgramDetailsCalc.ProgramID)
+									// numPayoutsToday ya es 0 en este caso
 								} else {
 									currentCyclePayoutAmountDecimal = programDailyShareDecimal.Div(decimal.NewFromInt(int64(numPayoutsToday)))
 								}
 							}
 						}
 					}
+					logrus.WithFields(logrus.Fields{
+						"program_id":                      latestProgramDetailsCalc.ProgramID,
+						"payout_frequency_used":           latestProgramDetailsCalc.PayoutFrequency,
+						"calculated_payouts_per_day":      numPayoutsToday, 
+						"total_daily_reward_config":       appCtx.Config.TotalDailyRewardAmount,
+						"group_lp_percentage_config":      appCtx.Config.GroupAllocations.LPPercentage,
+						"group_holder_percentage_config":  appCtx.Config.GroupAllocations.HolderPercentage,
+						"program_weight_config":           latestProgramDetailsCalc.ProgramWeight,
+						// "calculated_daily_amount_for_group": dailyAmountForGroup.String(), // Necesitaría dailyAmountForGroup aquí
+						// "calculated_program_daily_share":  programDailyShareDecimal.String(), // Necesitaría programDailyShareDecimal aquí
+						"calculated_cycle_payout_amount":  currentCyclePayoutAmountDecimal.String(),
+						"error_in_cycle_amount_calc":      calcErrForCycleAmount, // Será nil si no hay error
+					}).Info("DEBUG: Dynamic Payout Amount Calculation Details (Scheduled Task)")
 					// --- End Dynamic Payout Amount Calculation ---
 
 					// Capture skippedDetails and counts from CalculateRewards
@@ -510,7 +651,7 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 						return
 					}
 
-					payoutExecReport, errPayout := appCtx.PayoutExecutor.ExecutePayouts(appCtx.Config, latestProgramDetailsPayout)
+					payoutExecReport, errPayout := appCtx.PayoutExecutor.ExecutePayouts(appCtx, appCtx.Config, latestProgramDetailsPayout) // Pass appCtx
 					if errPayout != nil {
 						logrus.WithFields(logrus.Fields{"program_id": latestProgramDetailsPayout.ProgramID, "project": latestProgramDetailsPayout.ProjectName, "error": errPayout}).Error("Error general durante la ejecución de pagos")
 					} else {
@@ -524,6 +665,9 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 					
 					ui.PrintFinalReport(payoutExecReport, appCtx.Config.Network) // Use new summary printer
 					// Log ProgramSummary as structured JSON for monitoring
+					// Add ProgramRunSummary to AppContext
+					appCtx.AddProgramRunSummary(payoutExecReport.ProgramSummary)
+
 					logrus.WithFields(logrus.Fields{
 						"program_id":     payoutExecReport.ProgramSummary.ProgramID,
 						"program_name":   payoutExecReport.ProgramSummary.ProgramName,
@@ -550,6 +694,12 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 	}
 	logrus.Infof("Planificación de tareas completada. %d tareas combinadas (cálculo/pago) planificadas para programas activos.", scheduledCount)
 
+	// Print consolidated summary of the initial phase (e.g., initialRunPrograms results)
+	// before deciding on standby.
+	logrus.Info("Imprimiendo resumen consolidado de la fase de inicialización/planificación...")
+	ui.PrintConsolidatedSummary(appCtx) // This will show summaries from initialRunPrograms
+	appCtx.ClearAccumulatedSummaries()   // Clear them so the next consolidated report is fresh
+
 	// --- Inicio: Lógica de Espera Inteligente ---
 	if appCtx.Scheduler != nil {
 		// Cancelar cualquier temporizador de reactivación anterior
@@ -566,32 +716,73 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 			logrus.Warn("No hay tareas activas programadas. Deteniendo el planificador.")
 			appCtx.Scheduler.Stop()
 		} else {
-			// Hay tareas, encontrar la próxima ejecución
-			tasks := appCtx.Scheduler.GetTasks() // Usar GetTasks() que devuelve []scheduler.Task
-			var earliestNextRun time.Time
-			first := true
-			for _, task := range tasks { // Iterar sobre las tareas obtenidas
-				// Asegurarse de que NextRun no sea Zero y sea válida
-				if !task.NextRun.IsZero() {
-					if first || task.NextRun.Before(earliestNextRun) {
-						earliestNextRun = task.NextRun
-						first = false
+			// Hay tareas, encontrar la próxima ejecución DE UN PROGRAMA DE RECOMPENSAS
+			allTasks := appCtx.Scheduler.GetTasks()
+			var rewardProgramTasks []scheduler.Task // scheduler.Task, not models.Task
+			for _, task := range allTasks {
+				// Filter for reward program tasks (typically ending in "_run")
+				// and also ensure it's not the daily_token_burn or stellar_sync
+				if strings.HasSuffix(task.ID, "_run") && task.ID != "daily_token_burn_run" { // Assuming daily_token_burn might also end in _run if not handled
+					// A more robust way might be to check against program IDs from config if available
+					// For now, suffix check is a common pattern.
+					// Let's refine: check if task.ID (without _run) is a known program ID.
+					isRewardProg := false
+					taskBaseID := strings.TrimSuffix(task.ID, "_run")
+					for _, rp := range appCtx.Config.RewardPrograms {
+						if rp.ProgramID == taskBaseID {
+							isRewardProg = true
+							break
+						}
+					}
+					if isRewardProg {
+						rewardProgramTasks = append(rewardProgramTasks, task)
 					}
 				}
 			}
 
-			// Continuar solo si encontramos una próxima ejecución válida
-			if !first && !earliestNextRun.IsZero() { // 'first' será false si encontramos al menos una tarea válida
+			var earliestNextRun time.Time
+			earliestTaskID := "N/A (Ningún programa de recompensa)"
+			first := true
+
+			if len(rewardProgramTasks) == 0 {
+				logrus.Warn("No hay tareas de programas de recompensa activas programadas. El sistema podría entrar en espera indefinida si no hay otras tareas (como daily_burn).")
+				// If no reward programs, standby logic might behave unexpectedly or rely on other tasks like daily_burn.
+				// For now, let it proceed; if daily_burn is also far, it will sleep. If no tasks at all, scheduler might stop.
+				// This case means scheduledCount > 0 was due to non-reward-program tasks.
+			} else {
+				for _, task := range rewardProgramTasks {
+					if !task.NextRun.IsZero() {
+						if first || task.NextRun.Before(earliestNextRun) {
+							earliestNextRun = task.NextRun
+							earliestTaskID = task.ID
+							first = false
+						}
+					}
+				}
+			}
+			
+			// Continuar solo si encontramos una próxima ejecución válida DE UN PROGRAMA DE RECOMPENSAS
+			if !first && !earliestNextRun.IsZero() { 
 				now := time.Now()
 				durationUntilNext := earliestNextRun.Sub(now)
-				standbyThreshold := 15 * time.Minute
-				wakeUpMargin := 1 * time.Minute // Margen para despertar antes
+				standbyThreshold := 2 * time.Minute 
+				wakeUpMargin := 30 * time.Second    
 
-				logrus.Infof("Próxima tarea programada en: %v (%s)", durationUntilNext, earliestNextRun.Format(time.RFC3339))
+				logrus.Infof("Próximo ciclo de programa de recompensa ('%s') programado para %s (en %s).", earliestTaskID, earliestNextRun.Format(time.RFC1123), durationUntilNext.Round(time.Second))
 
 				if durationUntilNext > standbyThreshold {
-					// Entrar en modo espera
+					// Entrar en modo espera (next reward program task > 2 minutes away)
 					logrus.Warnf("La próxima tarea está a más de %v. Entrando en modo de espera.", standbyThreshold)
+					
+					// Print consolidated summary before stopping scheduler and entering standby
+					logrus.Info("Imprimiendo resumen consolidado antes de entrar en modo de espera...")
+					ui.PrintConsolidatedSummary(appCtx)
+					appCtx.ClearAccumulatedSummaries() // Clear summaries after printing
+
+					fmt.Printf("\n%s%s*** SISTEMA ENTRANDO EN MODO DE ESPERA INTELIGENTE ***%s\n", ColorBold, ColorYellow, ColorReset)
+					fmt.Printf("%s    Próxima tarea '%s' (%s) en: %s.%s\n", ColorYellow, earliestTaskID, earliestNextRun.Format(time.RFC1123), durationUntilNext.Round(time.Second), ColorReset)
+					fmt.Printf("%s    El planificador se detendrá. Reactivación programada %v antes.%s\n", ColorYellow, wakeUpMargin, ColorReset)
+
 					appCtx.Scheduler.Stop() // Detener cron
 
 					wakeUpDelay := durationUntilNext - wakeUpMargin
@@ -603,9 +794,11 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 
 					appCtx.StandbyMutex.Lock()
 					appCtx.StandbyWakeupTimer = time.AfterFunc(wakeUpDelay, func() {
-						logrus.Warn("Temporizador de reactivación disparado. Iniciando planificador...")
+						fmt.Printf("\n%s%s*** SISTEMA REACTIVÁNDOSE DESDE MODO DE ESPERA ***%s\n", ColorBold, ColorGreen, ColorReset)
+						logrus.Warn("Temporizador de reactivación disparado. Iniciando planificador para los siguientes ciclos...")
 						appCtx.Scheduler.Start()
-						logrus.Info("Planificador reactivado desde el modo de espera.")
+						logrus.Info("Planificador reactivado desde el modo de espera. El sistema está activo para los siguientes ciclos.")
+						fmt.Printf("%s    El sistema se ha reactivado y está listo para los siguientes ciclos de recompensas.%s\n\n", ColorGreen, ColorReset)
 						// Limpiar el temporizador después de disparar
 						appCtx.StandbyMutex.Lock()
 						appCtx.StandbyWakeupTimer = nil
@@ -614,14 +807,32 @@ func scheduleTasks(appCtx *appcontext.AppContext) {
 					appCtx.StandbyMutex.Unlock()
 
 				} else {
-					// La próxima tarea está cerca, asegurarse de que el planificador esté activo
-					logrus.Infof("La próxima tarea está dentro de %v. Asegurando que el planificador esté activo.", standbyThreshold)
+					// La próxima tarea está cerca (<= 2 minutes away), el sistema permanece activo.
+					logrus.Infof("La próxima tarea ('%s') está dentro de %v. El sistema permanecerá activo y esperando.", earliestTaskID, standbyThreshold)
+					
+					countdownMutex.Lock()
+					if stopCountdownChan != nil { // Stop previous countdown if any
+						close(stopCountdownChan)
+						stopCountdownChan = nil // Allow new countdown to start
+					}
+					stopCountdownChan = make(chan struct{})
+					go displayCountdown(earliestNextRun, stopCountdownChan)
+					countdownMutex.Unlock()
+					
+					// The fmt.Printf messages for "SISTEMA ACTIVO" are now handled by the countdown or its absence.
+					// We can remove the static Printf here if the countdown is sufficient.
+					// For now, let's keep a log, the countdown will provide the live update.
+					// Log message already includes task ID and time.
+					// fmt.Printf("\n%s%s*** SISTEMA ACTIVO - ESPERANDO PRÓXIMO CICLO ***%s\n", ColorBold, ColorCyan, ColorReset)
+					// fmt.Printf("%s    Próxima tarea (%s) en: %s.%s\n", ColorCyan, earliestNextRun.Format(time.RFC1123), durationUntilNext.Round(time.Second), ColorReset)
+
+
 					// Start es idempotente en robfig/cron v3, llamarlo asegura que esté corriendo
-					appCtx.Scheduler.Start()
+					appCtx.Scheduler.Start() 
 				}
 			} else {
-				// No se encontró próxima ejecución (raro si scheduledCount > 0)
-				logrus.Warn("Se programaron tareas, pero no se pudo determinar la próxima hora de ejecución. Asegurando que el planificador esté activo.")
+				// No se encontró próxima ejecución (raro si scheduledCount > 0, pero posible si todas las tareas son muy lejanas y el cron no da una 'next' válida o algo así)
+				logrus.Warn("Se programaron tareas, pero no se pudo determinar la próxima hora de ejecución. Asegurando que el planificador esté activo como fallback.")
 				appCtx.Scheduler.Start()
 			}
 		}
@@ -645,8 +856,10 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 
 			var skippedCalcDetailsInitial []models.CalculationSkippedDetail // Declare here to be accessible by both funcs
 			var initialConsideredCountInitial, eligibleCountInitial int      // Declare counts here
-			var currentCyclePayoutAmountInitial decimal.Decimal             
+			var currentCyclePayoutAmountInitial decimal.Decimal
 			var calcErrForCycleAmountInitial error
+			var numPayoutsTodayInitial int // Declarar numPayoutsTodayInitial aquí
+			var errFreqInitial error       // Declarar errFreqInitial aquí
 			
 			// --- Dynamic Payout Amount Calculation for Initial Run (moved outside anonymous funcs) ---
 			progForInitialRun := program // Use a copy for calculations
@@ -702,21 +915,36 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 						}
 						programDailyShareDecimalInitial := programWeightDecimalInitial.Div(totalWeightInGroupInitial).Mul(dailyAmountForGroupInitial)
 
-						numPayoutsTodayInitial, errFreqInitial := utils.CalculatePayoutsPerDay(progForInitialRun.PayoutFrequency)
+						numPayoutsTodayInitial, errFreqInitial = utils.CalculatePayoutsPerDay(progForInitialRun.PayoutFrequency) // Usar = en lugar de :=
 						if errFreqInitial != nil {
 							logrus.WithError(errFreqInitial).WithField("program_id", progForInitialRun.ProgramID).Error("[INITIAL RUN] Error calculating payouts per day from frequency")
 							currentCyclePayoutAmountInitial = decimal.Zero
 							calcErrForCycleAmountInitial = fmt.Errorf("invalid frequency for program %s: %w", progForInitialRun.ProgramID, errFreqInitial)
+							numPayoutsTodayInitial = -1 // Indicar error o valor no calculado
 						} else if numPayoutsTodayInitial == 0 {
 							logrus.WithField("program_id", progForInitialRun.ProgramID).Error("[INITIAL RUN] Calculated payouts per day is zero, cannot determine cycle amount.")
 							currentCyclePayoutAmountInitial = decimal.Zero
 							calcErrForCycleAmountInitial = fmt.Errorf("payouts per day is zero for program %s", progForInitialRun.ProgramID)
+							// numPayoutsTodayInitial ya es 0 en este caso
 						} else {
 							currentCyclePayoutAmountInitial = programDailyShareDecimalInitial.Div(decimal.NewFromInt(int64(numPayoutsTodayInitial)))
 						}
 					}
 				}
 			}
+			logrus.WithFields(logrus.Fields{
+				"program_id":                      progForInitialRun.ProgramID,
+				"payout_frequency_used":           progForInitialRun.PayoutFrequency,
+				"calculated_payouts_per_day":      numPayoutsTodayInitial,
+				"total_daily_reward_config":       appCtx.Config.TotalDailyRewardAmount,
+				"group_lp_percentage_config":      appCtx.Config.GroupAllocations.LPPercentage,
+				"group_holder_percentage_config":  appCtx.Config.GroupAllocations.HolderPercentage,
+				"program_weight_config":           progForInitialRun.ProgramWeight,
+				// "calculated_daily_amount_for_group": dailyAmountForGroupInitial.String(), // Necesitaría dailyAmountForGroupInitial aquí
+				// "calculated_program_daily_share":  programDailyShareDecimalInitial.String(), // Necesitaría programDailyShareDecimalInitial aquí
+				"calculated_cycle_payout_amount":  currentCyclePayoutAmountInitial.String(),
+				"error_in_cycle_amount_calc":      calcErrForCycleAmountInitial, // Será nil si no hay error
+			}).Info("DEBUG: Dynamic Payout Amount Calculation Details (Initial Run)")
 			// --- End Dynamic Payout Amount Calculation for Initial Run ---
 			
 			// Calculation anonymous function
@@ -782,14 +1010,16 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 						},
 						CalculationSkips: skippedCalcDetailsInitial, // Add calc skips
 					}
-					minimalReportInitial.ProgramSummary.ExecutionEndTime = time.Now()
-					ui.PrintFinalReport(minimalReportInitial, appCtx.Config.Network)
-					return
-				}
+				minimalReportInitial.ProgramSummary.ExecutionEndTime = time.Now()
+				ui.PrintFinalReport(minimalReportInitial, appCtx.Config.Network)
+				// Add minimal summary to appCtx as well
+				appCtx.AddProgramRunSummary(minimalReportInitial.ProgramSummary)
+				return
+			}
 
-				payoutExecReportInitial, err := appCtx.PayoutExecutor.ExecutePayouts(appCtx.Config, prog)
-				if err != nil {
-					logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": err}).Error("[INITIAL RUN] Error general durante la ejecución de pagos")
+			payoutExecReportInitial, err := appCtx.PayoutExecutor.ExecutePayouts(appCtx, appCtx.Config, prog) // Pass appCtx
+			if err != nil {
+				logrus.WithFields(logrus.Fields{"program_id": prog.ProgramID, "project": prog.ProjectName, "error": err}).Error("[INITIAL RUN] Error general durante la ejecución de pagos")
 				} else {
 					logrus.Infof("[INITIAL RUN] Proceso de ejecución de pagos completado para: %s (%s)", prog.ProjectName, prog.ProgramID)
 				}
@@ -797,12 +1027,14 @@ func initialRunPrograms(appCtx *appcontext.AppContext) {
 				payoutExecReportInitial.CalculationSkips = skippedCalcDetailsInitial
 				// Populate participant counts from calculation phase
 				payoutExecReportInitial.ProgramSummary.TotalParticipantsConsidered = initialConsideredCountInitial
-				payoutExecReportInitial.ProgramSummary.TotalParticipantsEligible = eligibleCountInitial
-				ui.PrintFinalReport(payoutExecReportInitial, appCtx.Config.Network) // Use new summary printer
-				// Log ProgramSummary as structured JSON for monitoring
-				logrus.WithFields(logrus.Fields{
-					"program_id":     payoutExecReportInitial.ProgramSummary.ProgramID,
-					"program_name":   payoutExecReportInitial.ProgramSummary.ProgramName,
+			payoutExecReportInitial.ProgramSummary.TotalParticipantsEligible = eligibleCountInitial
+			ui.PrintFinalReport(payoutExecReportInitial, appCtx.Config.Network) // Use new summary printer
+			// Add ProgramRunSummary to AppContext
+			appCtx.AddProgramRunSummary(payoutExecReportInitial.ProgramSummary)
+			// Log ProgramSummary as structured JSON for monitoring
+			logrus.WithFields(logrus.Fields{
+				"program_id":     payoutExecReportInitial.ProgramSummary.ProgramID,
+				"program_name":   payoutExecReportInitial.ProgramSummary.ProgramName,
 					"status":         payoutExecReportInitial.ProgramSummary.Status,
 					"start_time":     payoutExecReportInitial.ProgramSummary.ExecutionStartTime,
 					"end_time":       payoutExecReportInitial.ProgramSummary.ExecutionEndTime,
